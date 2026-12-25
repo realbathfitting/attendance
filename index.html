@@ -1,0 +1,2263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Micro Attendance — Cloud Workforce, Field GPS & Payroll</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google Font: Inter -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Leaflet.js CSS & JS for Live Maps & Geofencing -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <style>
+        html { scroll-behavior: smooth; }
+        body { font-family: 'Inter', sans-serif; }
+        .leaflet-container { border-radius: 0.75rem; z-index: 10; }
+
+        ::-webkit-scrollbar { width: 6px; height: 6px; }
+        ::-webkit-scrollbar-track { background: #f1f5f9; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
+        ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+
+        /* Smooth Dynamic Scroll & Motion Animations */
+        .reveal {
+            opacity: 0;
+            transform: translateY(18px);
+            transition: opacity 0.55s cubic-bezier(0.22, 1, 0.36, 1), transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+            will-change: opacity, transform;
+        }
+        .reveal.visible {
+            opacity: 1;
+            transform: translateY(0);
+        }
+        .hover-lift {
+            transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.25s cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .hover-lift:hover {
+            transform: translateY(-3px);
+            box-shadow: 0 12px 24px -8px rgba(15, 23, 42, 0.12);
+        }
+        @keyframes tabFadeIn {
+            from { opacity: 0; transform: translateY(8px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .tab-enter {
+            animation: tabFadeIn 0.35s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        }
+    </style>
+</head>
+<body class="bg-slate-50 text-slate-800 antialiased">
+
+    <!-- Toast Notifications -->
+    <div id="toast-container" class="fixed top-4 right-4 z-[9999] flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
+
+    <!-- Custom Modal Container -->
+    <div id="modal-overlay" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-[9000] hidden items-center justify-center p-4">
+        <div id="modal-content" class="bg-white rounded-2xl shadow-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto transform transition-all tab-enter"></div>
+    </div>
+
+    <!-- Main App Root -->
+    <div id="app-root" class="min-h-screen flex flex-col"></div>
+
+    <!-- Firebase v10 Modular SDK + App Logic -->
+    <script type="module">
+        import { initializeApp, getApps, deleteApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+        import {
+            getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, getDocs
+        } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+        /* =========================================================================
+           1. FIREBASE CONFIGURATION (PASTE YOUR CONFIG HERE FOR GITHUB/VERCEL)
+           You can also configure this live inside the app via "Cloud Sync" modal.
+        ========================================================================= */
+        const DEFAULT_FIREBASE_CONFIG = {
+            // apiKey: "AIzaSy...",
+            // authDomain: "your-project.firebaseapp.com",
+            // projectId: "office-attendence-833fc",
+            // storageBucket: "your-project.appspot.com",
+            // messagingSenderId: "123456789",
+            // appId: "1:123456789:web:abcdef"
+        };
+
+        const STORAGE_KEY = 'micro_attendance_prod_v2';
+        const FB_CONFIG_KEY = 'micro_attendance_fb_config_v1';
+        const PC_SYNC_ENABLED_KEY = 'micro_attendance_pc_sync_enabled_v1';
+        const PC_LAST_SYNC_KEY = 'micro_attendance_pc_last_sync_v1';
+        const TODAY_STR = () => new Date().toISOString().split('T')[0];
+        const CURRENT_MONTH_STR = () => new Date().toISOString().slice(0, 7);
+        const DAYS_OF_WEEK = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+        let fbApp = null;
+        let db = null;
+        let isCloudConnected = false;
+        let unsubscribers = [];
+        let gpsWatchId = null;
+
+        /* =========================================================================
+           1A. CORE STATE, SESSION & UTILITY HELPERS
+        ========================================================================= */
+        const DEFAULT_SETTINGS = {
+            companyName: 'Micro Attendance',
+            hqLat: 28.6139,
+            hqLng: 77.2090,
+            geofenceRadius: 250,
+            shiftStart: '09:30',
+            graceMinutes: 15,
+            lateFineAmount: 100,
+            globalWeeklyOff: 'Sunday',
+            overtimeMultiplier: 1.5
+        };
+
+        function getEmptyState() {
+            return {
+                settings: { ...DEFAULT_SETTINGS },
+                admins: [],
+                departments: [],
+                workers: [],
+                attendance: [],
+                leaves: [],
+                fines: [],
+                holidays: [],
+                notices: []
+            };
+        }
+
+        function daysAgoStr(days) {
+            const d = new Date();
+            d.setDate(d.getDate() - days);
+            return d.toISOString().split('T')[0];
+        }
+
+        function pruneOlderThan3Months(rawState) {
+            const cutoff = daysAgoStr(90);
+            const clean = { ...getEmptyState(), ...rawState };
+            clean.settings = { ...DEFAULT_SETTINGS, ...(rawState.settings || {}) };
+            clean.attendance = (rawState.attendance || []).filter(a => !a.date || a.date >= cutoff);
+            clean.fines = (rawState.fines || []).filter(f => !f.date || f.date >= cutoff);
+            clean.leaves = (rawState.leaves || []).filter(l => !l.date || l.date >= cutoff);
+            return clean;
+        }
+
+        function loadLocalState() {
+            try {
+                const raw = localStorage.getItem(STORAGE_KEY);
+                if (raw) return pruneOlderThan3Months(JSON.parse(raw));
+            } catch (e) { console.warn('Could not load local state:', e); }
+            return getEmptyState();
+        }
+
+        function saveLocalState() {
+            try {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+            } catch (e) { console.warn('Could not save local state:', e); }
+        }
+
+        let state = loadLocalState();
+        let session = { role: null, user: null };
+        let activeTab = 'dashboard';
+        let selectedPayrollMonth = CURRENT_MONTH_STR();
+        let mapInstance = null;
+        let cameraStream = null;
+        let capturedPhotoDataUrl = null;
+        let scrollObserver = null;
+
+        function formatINR(num) {
+            const val = Math.round(Number(num) || 0);
+            return '₹' + val.toLocaleString('en-IN');
+        }
+
+        function showToast(message, type = 'info') {
+            const container = document.getElementById('toast-container');
+            if (!container) return;
+            const colors = {
+                success: 'bg-emerald-600 text-white border-emerald-700',
+                error: 'bg-rose-600 text-white border-rose-700',
+                warning: 'bg-amber-500 text-white border-amber-600',
+                info: 'bg-slate-900 text-white border-slate-800'
+            };
+            const el = document.createElement('div');
+            el.className = `pointer-events-auto px-4 py-3 rounded-xl shadow-lg border text-xs font-semibold flex items-center justify-between gap-3 transition-all ${colors[type] || colors.info}`;
+            el.innerHTML = `<span>${message}</span>`;
+            container.appendChild(el);
+            setTimeout(() => {
+                el.style.opacity = '0';
+                el.style.transform = 'translateX(16px)';
+                setTimeout(() => el.remove(), 250);
+            }, 3200);
+        }
+
+        function openModal(html) {
+            const overlay = document.getElementById('modal-overlay');
+            const content = document.getElementById('modal-content');
+            if (!overlay || !content) return;
+            content.innerHTML = html;
+            overlay.classList.remove('hidden');
+            overlay.classList.add('flex');
+            if (window.lucide) lucide.createIcons();
+        }
+
+        function closeModal() {
+            const overlay = document.getElementById('modal-overlay');
+            if (!overlay) return;
+            overlay.classList.add('hidden');
+            overlay.classList.remove('flex');
+        }
+
+        function getDistanceMeters(lat1, lon1, lat2, lon2) {
+            const R = 6371000;
+            const dLat = (lat2 - lat1) * Math.PI / 180;
+            const dLon = (lon2 - lon1) * Math.PI / 180;
+            const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+                Math.sin(dLon / 2) * Math.sin(dLon / 2);
+            const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+            return Math.round(R * c);
+        }
+
+        function addCartoTileLayer(map) {
+            L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+                attribution: '&copy; OpenStreetMap &copy; CARTO',
+                subdomains: 'abcd',
+                maxZoom: 20
+            }).addTo(map);
+        }
+
+        function initScrollAnimations() {
+            if (scrollObserver) scrollObserver.disconnect();
+            const els = document.querySelectorAll('.reveal');
+            if (!('IntersectionObserver' in window)) {
+                els.forEach(el => el.classList.add('visible'));
+                return;
+            }
+            scrollObserver = new IntersectionObserver((entries) => {
+                entries.forEach(entry => {
+                    if (entry.isIntersecting) {
+                        entry.target.classList.add('visible');
+                        scrollObserver.unobserve(entry.target);
+                    }
+                });
+            }, { threshold: 0.08 });
+            els.forEach(el => scrollObserver.observe(el));
+        }
+
+        /* =========================================================================
+           1B. MASTER ADMIN PC AUTO-SYNC (INDEXEDDB + FILE SYSTEM ACCESS API)
+           Stores the local folder handle in IndexedDB so it persists across reboots.
+        ========================================================================= */
+        const IDB_NAME = 'MicroAttendanceMasterPC';
+        const IDB_STORE = 'handles';
+        let masterFolderHandle = null;
+        let masterFolderName = null;
+        let pcSyncEnabled = localStorage.getItem(PC_SYNC_ENABLED_KEY) === 'true';
+        let lastPcSyncTime = localStorage.getItem(PC_LAST_SYNC_KEY) || null;
+        let pcSyncDebounceTimer = null;
+        let pcFolderPermissionState = 'prompt'; // 'granted' | 'prompt' | 'denied' | 'unsupported'
+        const isFileSystemSupported = typeof window.showDirectoryPicker === 'function';
+
+        function openHandleDB() {
+            return new Promise((resolve, reject) => {
+                const req = indexedDB.open(IDB_NAME, 1);
+                req.onupgradeneeded = (e) => {
+                    const idb = e.target.result;
+                    if (!idb.objectStoreNames.contains(IDB_STORE)) {
+                        idb.createObjectStore(IDB_STORE);
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+
+        async function saveFolderHandleToIDB(handle) {
+            try {
+                const idb = await openHandleDB();
+                const tx = idb.transaction(IDB_STORE, 'readwrite');
+                tx.objectStore(IDB_STORE).put(handle, 'masterFolder');
+            } catch (e) { console.warn('Could not persist folder handle:', e); }
+        }
+
+        async function loadFolderHandleFromIDB() {
+            if (!isFileSystemSupported) {
+                pcFolderPermissionState = 'unsupported';
+                return null;
+            }
+            try {
+                const idb = await openHandleDB();
+                return new Promise((resolve) => {
+                    const tx = idb.transaction(IDB_STORE, 'readonly');
+                    const req = tx.objectStore(IDB_STORE).get('masterFolder');
+                    req.onsuccess = async () => {
+                        const handle = req.result || null;
+                        if (handle) {
+                            masterFolderHandle = handle;
+                            masterFolderName = handle.name;
+                            try {
+                                pcFolderPermissionState = await handle.queryPermission({ mode: 'readwrite' });
+                            } catch { pcFolderPermissionState = 'prompt'; }
+                        }
+                        resolve(handle);
+                    };
+                    req.onerror = () => resolve(null);
+                });
+            } catch { return null; }
+        }
+
+        async function clearFolderHandleFromIDB() {
+            try {
+                const idb = await openHandleDB();
+                const tx = idb.transaction(IDB_STORE, 'readwrite');
+                tx.objectStore(IDB_STORE).delete('masterFolder');
+            } catch {}
+            masterFolderHandle = null;
+            masterFolderName = null;
+            pcFolderPermissionState = isFileSystemSupported ? 'prompt' : 'unsupported';
+            renderApp();
+        }
+
+        async function linkMasterPCFolder() {
+            if (!isFileSystemSupported) {
+                showToast('Your browser does not support folder auto-sync. Please use Chrome or Edge, or use manual download.', 'warning');
+                return;
+            }
+            try {
+                const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+                masterFolderHandle = handle;
+                masterFolderName = handle.name;
+                pcFolderPermissionState = 'granted';
+                await saveFolderHandleToIDB(handle);
+                pcSyncEnabled = true;
+                localStorage.setItem(PC_SYNC_ENABLED_KEY, 'true');
+                showToast(`Linked Master PC folder: "${handle.name}". Syncing cloud data...`, 'success');
+                await writeAllDataToMasterPC(true);
+                renderApp();
+            } catch (err) {
+                if (err.name !== 'AbortError') {
+                    showToast('Could not link folder: ' + err.message, 'error');
+                }
+            }
+        }
+
+        async function reconnectMasterPCFolder() {
+            if (!masterFolderHandle) return linkMasterPCFolder();
+            try {
+                const perm = await masterFolderHandle.requestPermission({ mode: 'readwrite' });
+                pcFolderPermissionState = perm;
+                if (perm === 'granted') {
+                    showToast(`Reconnected to "${masterFolderName}"! Pulling online data...`, 'success');
+                    await writeAllDataToMasterPC(true);
+                } else {
+                    showToast('Folder write permission was denied.', 'warning');
+                }
+                renderApp();
+            } catch (err) {
+                showToast('Reconnect failed: ' + err.message, 'error');
+            }
+        }
+
+        function togglePcAutoSync() {
+            pcSyncEnabled = !pcSyncEnabled;
+            localStorage.setItem(PC_SYNC_ENABLED_KEY, String(pcSyncEnabled));
+            showToast(`Master PC Auto-Sync turned ${pcSyncEnabled ? 'ON' : 'OFF'}.`, 'info');
+            if (pcSyncEnabled && masterFolderHandle && pcFolderPermissionState === 'granted') {
+                writeAllDataToMasterPC(true);
+            }
+            renderApp();
+        }
+
+        function scheduleMasterPcSync() {
+            if (!pcSyncEnabled || session.role !== 'admin') return;
+            if (!masterFolderHandle || pcFolderPermissionState !== 'granted') return;
+            clearTimeout(pcSyncDebounceTimer);
+            pcSyncDebounceTimer = setTimeout(() => {
+                writeAllDataToMasterPC(false);
+            }, 1500);
+        }
+
+        async function writeTextFileToHandle(dirHandle, filename, content) {
+            const fileHandle = await dirHandle.getFileHandle(filename, { create: true });
+            const writable = await fileHandle.createWritable();
+            await writable.write(content);
+            await writable.close();
+        }
+
+        async function writeAllDataToMasterPC(showSuccessToast = true) {
+            if (!isFileSystemSupported) {
+                showToast('Auto-write requires Chrome or Edge. Use Download buttons instead.', 'warning');
+                return false;
+            }
+            if (!masterFolderHandle) {
+                if (showSuccessToast) showToast('Please link a Master PC folder first.', 'warning');
+                return false;
+            }
+            try {
+                const perm = await masterFolderHandle.queryPermission({ mode: 'readwrite' });
+                pcFolderPermissionState = perm;
+                if (perm !== 'granted') {
+                    if (showSuccessToast) showToast('Click "Reconnect Permission" to resume saving to your PC folder.', 'warning');
+                    renderApp();
+                    return false;
+                }
+
+                const nowIso = new Date().toISOString();
+                const cutoff = daysAgoStr(90);
+
+                // 1. Full Master Database Backup
+                const fullPayload = JSON.stringify({ syncedAt: nowIso, source: isCloudConnected ? 'Firebase Firestore' : 'Local', ...state }, null, 2);
+                await writeTextFileToHandle(masterFolderHandle, 'micro_attendance_master_db.json', fullPayload);
+
+                // 2. Last 3 Months Filtered Snapshot
+                const last3MonthsPayload = JSON.stringify({
+                    syncedAt: nowIso,
+                    windowDays: 90,
+                    sinceDate: cutoff,
+                    attendance: state.attendance.filter(a => a.date >= cutoff),
+                    fines: state.fines.filter(f => f.date >= cutoff),
+                    leaves: state.leaves.filter(l => l.date >= cutoff)
+                }, null, 2);
+                await writeTextFileToHandle(masterFolderHandle, 'attendance_last_3_months.json', last3MonthsPayload);
+
+                // 3. Attendance CSV Export
+                const rows = [['Date', 'Worker ID', 'Worker Name', 'Check-In', 'Check-Out', 'Status', 'Inside Geofence']];
+                state.attendance.forEach(a => rows.push([
+                    a.date, a.workerId, `"${(a.workerName || '').replace(/"/g, '""')}"`,
+                    a.checkIn, a.checkOut || '', a.status,
+                    a.insideGeofence == null ? 'No GPS' : (a.insideGeofence ? 'Yes' : 'No')
+                ]));
+                await writeTextFileToHandle(masterFolderHandle, 'attendance_export.csv', rows.map(r => r.join(',')).join('\n'));
+
+                lastPcSyncTime = new Date().toLocaleString('en-IN');
+                localStorage.setItem(PC_LAST_SYNC_KEY, lastPcSyncTime);
+                if (showSuccessToast) showToast(`Synced 3 files to Master PC folder "${masterFolderName}"!`, 'success');
+                renderApp();
+                return true;
+            } catch (err) {
+                console.error('Master PC write error:', err);
+                showToast('Failed writing to Master PC folder: ' + err.message, 'error');
+                return false;
+            }
+        }
+
+        function getSavedFirebaseConfig() {
+            if (DEFAULT_FIREBASE_CONFIG && DEFAULT_FIREBASE_CONFIG.apiKey && DEFAULT_FIREBASE_CONFIG.projectId) {
+                return DEFAULT_FIREBASE_CONFIG;
+            }
+            try {
+                const raw = localStorage.getItem(FB_CONFIG_KEY);
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (parsed.apiKey && parsed.projectId) return parsed;
+                }
+            } catch (e) { console.warn(e); }
+            return null;
+        }
+
+        async function initFirebaseSync(config) {
+            unsubscribers.forEach(u => u());
+            unsubscribers = [];
+            isCloudConnected = false;
+
+            if (!config || !config.apiKey || !config.projectId) {
+                db = null;
+                renderApp();
+                return false;
+            }
+
+            try {
+                if (getApps().length > 0) {
+                    await deleteApp(getApps()[0]);
+                }
+                fbApp = initializeApp(config);
+                db = getFirestore(fbApp);
+
+                // Quick connectivity test
+                await getDocs(collection(db, 'settings'));
+                isCloudConnected = true;
+
+                // Real-time listeners for all collections
+                const cols = ['admins', 'departments', 'workers', 'attendance', 'leaves', 'fines', 'holidays', 'notices'];
+                cols.forEach(colName => {
+                    const unsub = onSnapshot(collection(db, colName), (snap) => {
+                        state[colName] = snap.docs.map(d => ({ ...d.data(), id: d.id }));
+                        saveLocalState();
+                        scheduleMasterPcSync();
+                        renderApp();
+                    }, (err) => {
+                        console.error(`Firestore listener error (${colName}):`, err);
+                        isCloudConnected = false;
+                        showToast(`Firebase sync error on ${colName}: check Firestore rules.`, 'warning');
+                    });
+                    unsubscribers.push(unsub);
+                });
+
+                // Settings single doc listener
+                const unsubSettings = onSnapshot(doc(db, 'settings', 'main'), (snap) => {
+                    if (snap.exists()) {
+                        state.settings = { ...state.settings, ...snap.data() };
+                        saveLocalState();
+                        scheduleMasterPcSync();
+                        renderApp();
+                    }
+                });
+                unsubscribers.push(unsubSettings);
+
+                renderApp();
+                return true;
+            } catch (err) {
+                console.error('Firebase init failed:', err);
+                isCloudConnected = false;
+                db = null;
+                renderApp();
+                throw err;
+            }
+        }
+
+        async function cloudSet(colName, id, data) {
+            saveLocalState();
+            if (isCloudConnected && db) {
+                try {
+                    await setDoc(doc(db, colName, String(id)), data, { merge: true });
+                } catch (e) {
+                    console.error('cloudSet error:', e);
+                    showToast('Cloud write failed (check Firestore rules). Saved locally.', 'warning');
+                }
+            }
+        }
+
+        async function cloudDelete(colName, id) {
+            saveLocalState();
+            if (isCloudConnected && db) {
+                try {
+                    await deleteDoc(doc(db, colName, String(id)));
+                } catch (e) {
+                    console.error('cloudDelete error:', e);
+                    showToast('Cloud delete failed.', 'warning');
+                }
+            }
+        }
+
+        function renderCloudBadge() {
+            return `
+            <button onclick="openCloudConfigModal()" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition cursor-pointer ${
+                isCloudConnected
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                    : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
+            }" title="Configure Firebase Cloud Sync">
+                <span class="w-2 h-2 rounded-full ${isCloudConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}"></span>
+                ${isCloudConnected ? 'Firebase Live Sync' : 'Local Mode — Connect Firebase'}
+            </button>`;
+        }
+
+        function openCloudConfigModal() {
+            const current = getSavedFirebaseConfig();
+            const currentStr = current ? JSON.stringify(current, null, 2) : '';
+            openModal(`
+                <div class="p-6">
+                    <div class="flex items-center justify-between mb-3">
+                        <h3 class="text-lg font-bold text-slate-900 flex items-center gap-2">
+                            <i data-lucide="cloud" class="w-5 h-5 text-indigo-600"></i> Firebase Cloud Sync
+                        </h3>
+                        <button onclick="closeModal()" class="text-slate-400 hover:text-slate-600"><i data-lucide="x" class="w-5 h-5"></i></button>
+                    </div>
+                    <p class="text-xs text-slate-500 mb-3">
+                        Paste your Firebase Web App config JSON below to enable instant live sync across phones, office Wi-Fi, and remote field workers.
+                    </p>
+                    <form onsubmit="submitFirebaseConfig(event)" class="space-y-3">
+                        <textarea id="fb-config-input" rows="8" placeholder='{\n  "apiKey": "AIzaSy...",\n  "authDomain": "your-app.firebaseapp.com",\n  "projectId": "office-attendence-833fc",\n  "appId": "1:123:web:abc"\n}'
+                            class="w-full px-3 py-2.5 rounded-xl border border-slate-200 font-mono text-xs focus:border-indigo-500 outline-none">${currentStr}</textarea>
+                        <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                            <button type="button" onclick="disconnectFirebase()" class="px-3 py-2 rounded-xl bg-rose-50 text-rose-600 text-xs font-semibold hover:bg-rose-100">Use Local Mode</button>
+                            <div class="flex gap-2">
+                                <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-xs font-semibold">Cancel</button>
+                                <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">Connect & Sync</button>
+                            </div>
+                        </div>
+                    </form>
+                </div>`);
+        }
+
+        async function submitFirebaseConfig(e) {
+            e.preventDefault();
+            const raw = document.getElementById('fb-config-input').value.trim();
+            try {
+                const parsed = JSON.parse(raw);
+                if (!parsed.apiKey || !parsed.projectId) throw new Error('Missing apiKey or projectId');
+                localStorage.setItem(FB_CONFIG_KEY, JSON.stringify(parsed));
+                showToast('Testing Firebase connection...', 'info');
+                await initFirebaseSync(parsed);
+                closeModal();
+                showToast('Firebase Firestore connected! Live sync active.', 'success');
+            } catch (err) {
+                showToast('Connection failed: ' + (err.message || 'Invalid JSON config'), 'error');
+            }
+        }
+
+        async function disconnectFirebase() {
+            localStorage.removeItem(FB_CONFIG_KEY);
+            await initFirebaseSync(null);
+            closeModal();
+            showToast('Switched to Local Mode.', 'info');
+        }
+
+        document.addEventListener('DOMContentLoaded', async () => {
+            await loadFolderHandleFromIDB();
+            const cfg = getSavedFirebaseConfig();
+            if (cfg) {
+                try {
+                    await initFirebaseSync(cfg);
+                } catch (e) {
+                    renderApp();
+                }
+            } else {
+                renderApp();
+            }
+        });
+
+        /* =========================================================================
+           3. PAYROLL & SALARY CALCULATOR
+        ========================================================================= */
+        function calculateWorkerSalary(worker, monthStr) {
+            const [yr, mo] = monthStr.split('-').map(Number);
+            const daysInMonth = new Date(yr, mo, 0).getDate();
+
+            let workingDays = 0;
+            const globalHolDates = new Set(state.holidays.map(h => h.date));
+            const customHolDates = new Set(worker.customHolidays || []);
+
+            for (let d = 1; d <= daysInMonth; d++) {
+                const dateObj = new Date(yr, mo - 1, d);
+                const dateStr = `${yr}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+                const dayName = DAYS_OF_WEEK[dateObj.getDay()];
+                const isWeeklyOff = dayName === (worker.weeklyOff || state.settings.globalWeeklyOff);
+                if (!isWeeklyOff && !globalHolDates.has(dateStr) && !customHolDates.has(dateStr)) {
+                    workingDays++;
+                }
+            }
+            if (workingDays === 0) workingDays = 26;
+
+            const dailyRate = worker.salary / workingDays;
+            const baseHourlyRate = Number(worker.baseHourlyRate) || Math.round(dailyRate / 8);
+
+            const monthAtt = state.attendance.filter(a => a.workerId === worker.id && a.date.startsWith(monthStr));
+            const presentDays = monthAtt.length;
+            const lateDays = monthAtt.filter(a => a.status === 'Late').length;
+            const overtimeHours = monthAtt.reduce((sum, a) => sum + (Number(a.overtimeHours) || 0), 0);
+
+            const monthLeaves = state.leaves.filter(l => l.workerId === worker.id && l.date.startsWith(monthStr) && l.type === 'Unpaid' && l.status === 'Approved');
+            const unpaidLeaveDays = monthLeaves.length;
+
+            const monthFines = state.fines.filter(f => f.workerId === worker.id && f.date.startsWith(monthStr));
+            const totalFines = monthFines.reduce((sum, f) => sum + (Number(f.amount) || 0), 0);
+
+            const unpaidDeduction = unpaidLeaveDays * dailyRate;
+            const isEligible = worker.overtimeEligible !== false;
+            const appliedOtRate = Number(worker.customOvertimeRate) > 0
+                ? Number(worker.customOvertimeRate)
+                : baseHourlyRate * (Number(state.settings.overtimeMultiplier) || 1.5);
+
+            const overtimePay = isEligible ? (overtimeHours * appliedOtRate) : 0;
+            const netSalary = Math.max(0, worker.salary - unpaidDeduction - totalFines + overtimePay);
+
+            return {
+                baseSalary: worker.salary, workingDays, dailyRate, baseHourlyRate,
+                presentDays, lateDays, unpaidLeaveDays, unpaidDeduction,
+                totalFines, overtimeEligible: isEligible, overtimeHours, appliedOtRate,
+                overtimePay, netSalary
+            };
+        }
+
+        /* =========================================================================
+           4. AUTH & PORTAL SWITCHING
+        ========================================================================= */
+        async function handlePrimaryAdminSetup(e) {
+            e.preventDefault();
+            const name = document.getElementById('setup-name').value.trim();
+            const id = document.getElementById('setup-id').value.trim();
+            const password = document.getElementById('setup-password').value.trim();
+            if (!name || !id || !password) return;
+
+            const newAdmin = { id, name, password, roleLabel: 'Owner / Primary Admin', primary: true };
+            state.admins.push(newAdmin);
+            await cloudSet('admins', id, newAdmin);
+            await cloudSet('settings', 'main', state.settings);
+
+            session = { role: 'admin', user: newAdmin };
+            activeTab = 'dashboard';
+            showToast(`Primary Admin "${name}" created!`, 'success');
+            renderApp();
+        }
+
+        function handleLoginSubmit(e) {
+            e.preventDefault();
+            const userId = document.getElementById('login-id').value.trim();
+            const password = document.getElementById('login-password').value.trim();
+
+            const matchedAdmin = state.admins.find(a => a.id.toLowerCase() === userId.toLowerCase() && a.password === password);
+            if (matchedAdmin) {
+                session = { role: 'admin', user: matchedAdmin };
+                activeTab = 'dashboard';
+                showToast(`Welcome back, ${matchedAdmin.name}!`, 'success');
+                renderApp();
+                return;
+            }
+
+            const worker = state.workers.find(w => w.id.toLowerCase() === userId.toLowerCase() && w.password === password);
+            if (worker) {
+                session = { role: 'worker', user: worker };
+                activeTab = worker.role === 'field' ? 'field_gps' : 'worker_home';
+                showToast(`Signed in as ${worker.name} (${worker.id})`, 'success');
+                renderApp();
+                return;
+            }
+
+            showToast('Invalid User ID or password.', 'error');
+        }
+
+        function openPublicBoard() {
+            session = { role: 'public', user: null };
+            renderApp();
+        }
+
+        function logout() {
+            stopCamera();
+            stopGpsWatch();
+            session = { role: null, user: null };
+            activeTab = 'dashboard';
+            renderApp();
+        }
+
+        function setTab(tab) {
+            stopCamera();
+            activeTab = tab;
+            renderApp();
+        }
+
+        /* =========================================================================
+           5. MAIN RENDERER
+        ========================================================================= */
+        function renderApp() {
+            const root = document.getElementById('app-root');
+            if (!session.role) {
+                root.innerHTML = state.admins.length === 0 ? renderFirstTimeSetupScreen() : renderLoginScreen();
+            } else if (session.role === 'public') {
+                root.innerHTML = renderPublicNoticeBoard();
+            } else if (session.role === 'admin') {
+                root.innerHTML = renderAdminLayout();
+                if (activeTab === 'live_map') setTimeout(initAdminMap, 120);
+            } else if (session.role === 'worker') {
+                const fresh = state.workers.find(w => w.id === session.user.id);
+                if (fresh) session.user = fresh;
+                root.innerHTML = renderWorkerLayout();
+                if (activeTab === 'field_gps') setTimeout(initFieldWorkerMap, 120);
+            }
+            if (window.lucide) lucide.createIcons();
+            setTimeout(initScrollAnimations, 60);
+        }
+
+        /* =========================================================================
+           6. FIRST-TIME SETUP & LOGIN SCREENS
+        ========================================================================= */
+        function renderFirstTimeSetupScreen() {
+            return `
+            <div class="min-h-screen bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 flex items-center justify-center p-4">
+                <div class="w-full max-w-5xl grid md:grid-cols-2 bg-white rounded-3xl shadow-2xl overflow-hidden reveal">
+                    <div class="bg-slate-900 text-white p-8 md:p-10 flex flex-col justify-between relative overflow-hidden">
+                        <div class="absolute -top-20 -right-20 w-64 h-64 bg-indigo-600/20 rounded-full blur-3xl"></div>
+                        <div class="relative z-10">
+                            <div class="flex items-center justify-between gap-2 mb-8">
+                                <div class="flex items-center gap-3">
+                                    <div class="w-11 h-11 rounded-2xl bg-indigo-600 flex items-center justify-center shadow-lg shadow-indigo-500/30">
+                                        <i data-lucide="radar" class="w-6 h-6 text-white"></i>
+                                    </div>
+                                    <div>
+                                        <h1 class="text-xl font-bold tracking-tight">Micro Attendance</h1>
+                                        <p class="text-xs text-slate-400">GitHub Pages • Vercel • Firebase</p>
+                                    </div>
+                                </div>
+                            </div>
+                            <h2 class="text-3xl font-extrabold leading-tight mb-4">Initial Workspace Setup</h2>
+                            <p class="text-slate-300 text-sm leading-relaxed mb-6">
+                                Create your Primary Admin Account or connect your Firebase Firestore project first so existing cloud data loads automatically.
+                            </p>
+                            <div class="space-y-3 text-sm text-slate-200">
+                                <div class="flex items-center gap-2.5"><i data-lucide="map-pin" class="w-4 h-4 text-emerald-400"></i> Real-Time GPS & Office Geo-Fencing</div>
+                                <div class="flex items-center gap-2.5"><i data-lucide="camera" class="w-4 h-4 text-indigo-400"></i> Live Webcam Face Capture Attendance</div>
+                                <div class="flex items-center gap-2.5"><i data-lucide="cloud" class="w-4 h-4 text-sky-400"></i> Firebase Firestore Real-Time Sync</div>
+                            </div>
+                        </div>
+                        <div class="relative z-10 mt-8 pt-6 border-t border-slate-800 flex items-center justify-between gap-2">
+                            ${renderCloudBadge()}
+                            <button onclick="openPublicBoard()" class="text-indigo-400 hover:text-indigo-300 text-xs font-semibold flex items-center gap-1 transition">
+                                Notice Board <i data-lucide="arrow-right" class="w-3.5 h-3.5"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="p-8 md:p-10 flex flex-col justify-center">
+                        <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-50 text-indigo-700 text-xs font-semibold w-fit mb-4">
+                            <i data-lucide="shield-check" class="w-3.5 h-3.5"></i> First-Time Setup
+                        </div>
+                        <h3 class="text-2xl font-bold text-slate-900 mb-1">Create Primary Admin Account</h3>
+                        <p class="text-sm text-slate-500 mb-6">Set your own administrator credentials to manage workers, GPS tracking, and payroll.</p>
+
+                        <form onsubmit="handlePrimaryAdminSetup(event)" class="space-y-4">
+                            <div>
+                                <label class="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">Full Name</label>
+                                <input id="setup-name" type="text" required placeholder="e.g., Rajesh Kumar"
+                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 outline-none text-sm transition">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">Admin ID / Username</label>
+                                <input id="setup-id" type="text" required placeholder="e.g., owner_admin"
+                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 outline-none text-sm transition">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">Password</label>
+                                <input id="setup-password" type="password" required placeholder="Create a strong password"
+                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 outline-none text-sm transition">
+                            </div>
+                            <button type="submit" class="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm shadow-lg shadow-indigo-200 transition hover-lift">
+                                Create Admin & Enter Dashboard
+                            </button>
+                        </form>
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        function renderLoginScreen() {
+            return `
+            <div class="min-h-screen bg-gradient-to-br from-slate-900 via-slate-800 to-indigo-950 flex items-center justify-center p-4">
+                <div class="w-full max-w-5xl grid md:grid-cols-2 bg-white rounded-3xl shadow-2xl overflow-hidden reveal">
+                    <div class="bg-slate-900 text-white p-8 md:p-10 flex flex-col justify-between relative overflow-hidden">
+                        <div class="absolute -top-20 -right-20 w-64 h-64 bg-indigo-600/20 rounded-full blur-3xl"></div>
+                        <div class="relative z-10">
+                            <div class="flex items-center gap-3 mb-8">
+                                <div class="w-11 h-11 rounded-2xl bg-indigo-600 flex items-center justify-center shadow-lg shadow-indigo-500/30">
+                                    <i data-lucide="radar" class="w-6 h-6 text-white"></i>
+                                </div>
+                                <div>
+                                    <h1 class="text-xl font-bold tracking-tight">${state.settings.companyName}</h1>
+                                    <p class="text-xs text-slate-400">Attendance • Field GPS • Payroll</p>
+                                </div>
+                            </div>
+                            <h2 class="text-3xl font-extrabold leading-tight mb-4">Workforce Tracking & Automated Payroll</h2>
+                            <p class="text-slate-300 text-sm leading-relaxed mb-6">
+                                Sign in to manage live field GPS tracking, webcam face-capture attendance, custom overtime rates, fines, unpaid leaves, and 3-month backups.
+                            </p>
+                            <div class="space-y-3 text-sm text-slate-200">
+                                <div class="flex items-center gap-2.5"><i data-lucide="map-pin" class="w-4 h-4 text-emerald-400"></i> Real-Time Geolocation & Geo-Fencing</div>
+                                <div class="flex items-center gap-2.5"><i data-lucide="camera" class="w-4 h-4 text-indigo-400"></i> Live Webcam Face Capture Attendance</div>
+                                <div class="flex items-center gap-2.5"><i data-lucide="shield-check" class="w-4 h-4 text-amber-400"></i> Multi-Admin Management & Cloud Sync</div>
+                            </div>
+                        </div>
+                        <div class="relative z-10 mt-8 pt-6 border-t border-slate-800 flex items-center justify-between gap-2">
+                            ${renderCloudBadge()}
+                            <button onclick="openPublicBoard()" class="text-indigo-400 hover:text-indigo-300 text-xs font-semibold flex items-center gap-1 transition">
+                                Notice Board <i data-lucide="arrow-right" class="w-3.5 h-3.5"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="p-8 md:p-10 flex flex-col justify-center">
+                        <h3 class="text-2xl font-bold text-slate-900 mb-1">Sign in to Portal</h3>
+                        <p class="text-sm text-slate-500 mb-6">Enter your Admin ID or Admin-assigned Worker ID</p>
+
+                        <form onsubmit="handleLoginSubmit(event)" class="space-y-4">
+                            <div>
+                                <label class="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">User ID / Worker ID</label>
+                                <input id="login-id" type="text" required placeholder="Enter your ID"
+                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 outline-none text-sm transition">
+                            </div>
+                            <div>
+                                <label class="block text-xs font-semibold text-slate-600 uppercase tracking-wider mb-1.5">Password</label>
+                                <input id="login-password" type="password" required placeholder="••••••••"
+                                    class="w-full px-4 py-3 rounded-xl border border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 outline-none text-sm transition">
+                            </div>
+                            <button type="submit" class="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm shadow-lg shadow-indigo-200 transition hover-lift">
+                                Sign In
+                            </button>
+                        </form>
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        /* =========================================================================
+           7. PUBLIC NOTICE BOARD
+        ========================================================================= */
+        function renderPublicNoticeBoard() {
+            const pinned = state.notices.filter(n => n.pinned);
+            const others = state.notices.filter(n => !n.pinned);
+            const allNotices = [...pinned, ...others];
+
+            return `
+            <div class="min-h-screen bg-slate-50">
+                <header class="bg-slate-900 text-white px-6 py-4 flex flex-wrap items-center justify-between gap-4 shadow">
+                    <div class="flex items-center gap-3">
+                        <div class="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center">
+                            <i data-lucide="megaphone" class="w-5 h-5"></i>
+                        </div>
+                        <div>
+                            <h1 class="font-bold text-lg">${state.settings.companyName}</h1>
+                            <p class="text-xs text-slate-400">Public Notice Board & Holiday Dashboard</p>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-3">
+                        ${renderCloudBadge()}
+                        <button onclick="logout()" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-sm font-medium flex items-center gap-2 transition">
+                            <i data-lucide="log-in" class="w-4 h-4"></i> Login
+                        </button>
+                    </div>
+                </header>
+
+                <main class="max-w-6xl mx-auto p-6 grid lg:grid-cols-3 gap-6 tab-enter">
+                    <div class="lg:col-span-2 space-y-4">
+                        <h2 class="text-xl font-bold text-slate-900 flex items-center gap-2">
+                            <i data-lucide="bell" class="w-5 h-5 text-indigo-600"></i> Company Announcements
+                        </h2>
+                        ${allNotices.length ? allNotices.map(n => `
+                            <div class="bg-white rounded-2xl p-5 border ${n.pinned ? 'border-indigo-200 ring-1 ring-indigo-100' : 'border-slate-200'} shadow-sm hover-lift reveal">
+                                <div class="flex items-center justify-between gap-2 mb-2">
+                                    <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold ${n.pinned ? 'bg-indigo-100 text-indigo-700' : 'bg-slate-100 text-slate-600'}">
+                                        ${n.pinned ? 'Pinned • ' : ''}${n.department}
+                                    </span>
+                                    <span class="text-xs text-slate-400">${n.date}</span>
+                                </div>
+                                <h3 class="text-lg font-bold text-slate-900 mb-1">${n.title}</h3>
+                                <p class="text-sm text-slate-600 leading-relaxed">${n.body}</p>
+                            </div>
+                        `).join('') : `
+                            <div class="bg-white rounded-2xl p-8 border border-dashed border-slate-300 text-center text-slate-500 text-sm">
+                                No notices published yet. Admins can post announcements from the Notice Board tab.
+                            </div>
+                        `}
+                    </div>
+
+                    <div class="space-y-6">
+                        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm hover-lift reveal">
+                            <h3 class="font-bold text-slate-900 mb-3 flex items-center gap-2">
+                                <i data-lucide="calendar-heart" class="w-5 h-5 text-rose-500"></i> Upcoming Holidays
+                            </h3>
+                            <div class="space-y-2.5">
+                                ${state.holidays.length ? state.holidays.map(h => `
+                                    <div class="flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-100">
+                                        <div>
+                                            <div class="font-semibold text-sm text-slate-800">${h.title}</div>
+                                            <div class="text-xs text-slate-500">${h.scope}</div>
+                                        </div>
+                                        <span class="text-xs font-bold text-indigo-600 bg-indigo-50 px-2.5 py-1 rounded-lg">${h.date}</span>
+                                    </div>
+                                `).join('') : `<p class="text-xs text-slate-500">No holidays added yet.</p>`}
+                            </div>
+                        </div>
+
+                        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm hover-lift reveal">
+                            <h3 class="font-bold text-slate-900 mb-3 flex items-center gap-2">
+                                <i data-lucide="building-2" class="w-5 h-5 text-emerald-600"></i> Departments
+                            </h3>
+                            <div class="space-y-2">
+                                ${state.departments.length ? state.departments.map(d => {
+                                    const count = state.workers.filter(w => w.departmentId === d.id).length;
+                                    return `<div class="flex items-center justify-between text-sm py-1.5 border-b border-slate-100 last:border-0">
+                                        <span class="font-medium text-slate-700">${d.name}</span>
+                                        <span class="text-xs text-slate-500">${count} staff</span>
+                                    </div>`;
+                                }).join('') : `<p class="text-xs text-slate-500">No departments created yet.</p>`}
+                            </div>
+                        </div>
+                    </div>
+                </main>
+            </div>`;
+        }
+
+        /* =========================================================================
+           8. ADMIN CONSOLE
+        ========================================================================= */
+        const ADMIN_TABS = [
+            { id: 'dashboard', label: 'Overview', icon: 'layout-dashboard' },
+            { id: 'live_map', label: 'Live GPS Map', icon: 'map-pin' },
+            { id: 'workers', label: 'Workers & OT', icon: 'users' },
+            { id: 'admins', label: 'Manage Admins', icon: 'shield-check' },
+            { id: 'attendance', label: 'Attendance & Selfie', icon: 'camera' },
+            { id: 'leaves_fines', label: 'Leaves & Fines', icon: 'alert-circle' },
+            { id: 'holidays', label: 'Holidays', icon: 'calendar' },
+            { id: 'payroll', label: 'Salary Calculator', icon: 'indian-rupee' },
+            { id: 'notices', label: 'Notice Board', icon: 'megaphone' },
+            { id: 'backup', label: 'Master PC Sync', icon: 'hard-drive-download' },
+            { id: 'settings', label: 'Admin Variables', icon: 'settings' }
+        ];
+
+        function renderAdminLayout() {
+            return `
+            <div class="min-h-screen flex flex-col lg:flex-row bg-slate-50">
+                <aside class="w-full lg:w-64 bg-slate-900 text-slate-300 flex flex-col shrink-0">
+                    <div class="p-5 flex items-center justify-between border-b border-slate-800">
+                        <div class="flex items-center gap-2.5">
+                            <div class="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center text-white">
+                                <i data-lucide="radar" class="w-5 h-5"></i>
+                            </div>
+                            <div>
+                                <div class="font-bold text-white text-sm leading-tight">${state.settings.companyName}</div>
+                                <div class="text-[11px] text-slate-400">${session.user.name}</div>
+                            </div>
+                        </div>
+                        <button onclick="logout()" class="lg:hidden p-2 rounded-lg bg-slate-800 text-slate-300" title="Logout">
+                            <i data-lucide="log-out" class="w-4 h-4"></i>
+                        </button>
+                    </div>
+                    <div class="px-4 pt-3 hidden lg:block">${renderCloudBadge()}</div>
+                    <nav class="p-3 flex lg:flex-col gap-1 overflow-x-auto lg:overflow-visible flex-1">
+                        ${ADMIN_TABS.map(t => `
+                            <button onclick="setTab('${t.id}')" class="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-sm font-medium whitespace-nowrap transition ${
+                                activeTab === t.id ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+                            }">
+                                <i data-lucide="${t.icon}" class="w-4 h-4 shrink-0"></i>
+                                <span>${t.label}</span>
+                            </button>
+                        `).join('')}
+                    </nav>
+                    <div class="hidden lg:block p-4 border-t border-slate-800">
+                        <button onclick="logout()" class="w-full flex items-center justify-center gap-2 px-3 py-2.5 rounded-xl bg-slate-800 hover:bg-rose-600 text-slate-200 hover:text-white text-sm font-medium transition">
+                            <i data-lucide="log-out" class="w-4 h-4"></i> Logout
+                        </button>
+                    </div>
+                </aside>
+
+                <main class="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 overflow-y-auto">
+                    <div class="max-w-7xl mx-auto tab-enter">
+                        <div class="lg:hidden mb-4">${renderCloudBadge()}</div>
+                        ${renderAdminTabContent()}
+                    </div>
+                </main>
+            </div>`;
+        }
+
+        function renderAdminTabContent() {
+            switch (activeTab) {
+                case 'dashboard': return renderAdminDashboard();
+                case 'live_map': return renderAdminLiveMap();
+                case 'workers': return renderAdminWorkersAndDepts();
+                case 'admins': return renderAdminManagement();
+                case 'attendance': return renderAdminAttendance();
+                case 'leaves_fines': return renderAdminLeavesAndFines();
+                case 'holidays': return renderAdminHolidays();
+                case 'payroll': return renderAdminPayroll();
+                case 'notices': return renderAdminNotices();
+                case 'backup': return renderBackupPanel();
+                case 'settings': return renderAdminSettings();
+                default: return renderAdminDashboard();
+            }
+        }
+
+        function renderAdminDashboard() {
+            const today = TODAY_STR();
+            const todayAtt = state.attendance.filter(a => a.date === today);
+            const lateToday = todayAtt.filter(a => a.status === 'Late').length;
+            const fieldCount = state.workers.filter(w => w.role === 'field').length;
+            const insideCount = state.workers.filter(w => w.insideGeofence === true).length;
+            const monthFines = state.fines.filter(f => f.date.startsWith(CURRENT_MONTH_STR())).reduce((s, f) => s + Number(f.amount), 0);
+
+            return `
+            <div class="flex flex-wrap items-center justify-between gap-4 mb-6">
+                <div>
+                    <h1 class="text-2xl font-bold text-slate-900">Dashboard Overview</h1>
+                    <p class="text-sm text-slate-500">${state.settings.companyName} • ${today}</p>
+                </div>
+                <div class="flex gap-2">
+                    <button onclick="setTab('backup')" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold flex items-center gap-2 transition hover-lift">
+                        <i data-lucide="hard-drive-download" class="w-4 h-4"></i> Master PC Sync
+                    </button>
+                    <button onclick="setTab('live_map')" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold flex items-center gap-2 transition hover-lift">
+                        <i data-lucide="map-pin" class="w-4 h-4"></i> Live Map
+                    </button>
+                </div>
+            </div>
+
+            <!-- Master PC Auto-Sync Quick Status Banner -->
+            <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm mb-6 flex flex-wrap items-center justify-between gap-4 reveal">
+                <div class="flex items-center gap-3">
+                    <div class="w-10 h-10 rounded-xl ${masterFolderHandle && pcFolderPermissionState === 'granted' ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'} flex items-center justify-center">
+                        <i data-lucide="hard-drive" class="w-5 h-5"></i>
+                    </div>
+                    <div>
+                        <div class="text-sm font-bold text-slate-900 flex items-center gap-2">
+                            Master PC Auto-Sync
+                            <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${isCloudConnected ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}">
+                                ${isCloudConnected ? 'Cloud Online' : 'Local Only'}
+                            </span>
+                        </div>
+                        <div class="text-xs text-slate-500">
+                            ${!isFileSystemSupported ? 'Use Chrome/Edge for direct PC folder sync (or manual download).' :
+                              !masterFolderHandle ? 'No Master PC folder linked yet. Data stays safe online until linked.' :
+                              pcFolderPermissionState !== 'granted' ? `Folder "${masterFolderName}" remembered — click Reconnect to resume saving.` :
+                              `Linked to "${masterFolderName}" • Last saved: ${lastPcSyncTime || 'Pending first sync'}`}
+                        </div>
+                    </div>
+                </div>
+                <div class="flex items-center gap-2">
+                    ${isFileSystemSupported && !masterFolderHandle ? `<button onclick="linkMasterPCFolder()" class="px-3.5 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700">Link PC Folder</button>` : ''}
+                    ${isFileSystemSupported && masterFolderHandle && pcFolderPermissionState !== 'granted' ? `<button onclick="reconnectMasterPCFolder()" class="px-3.5 py-2 rounded-xl bg-amber-500 text-white text-xs font-semibold hover:bg-amber-600">Reconnect Permission</button>` : ''}
+                    ${isFileSystemSupported && masterFolderHandle && pcFolderPermissionState === 'granted' ? `<button onclick="writeAllDataToMasterPC(true)" class="px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold hover:bg-emerald-700">Sync Now to PC</button>` : ''}
+                    <button onclick="setTab('backup')" class="px-3 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-semibold hover:bg-slate-200">Settings</button>
+                </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+                <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm hover-lift reveal">
+                    <div class="text-xs font-semibold text-slate-500 uppercase">Total Workers</div>
+                    <div class="text-3xl font-extrabold text-slate-900 mt-1">${state.workers.length}</div>
+                    <div class="text-xs text-emerald-600 mt-2 font-medium">${fieldCount} Field Staff • ${insideCount} Inside HQ</div>
+                </div>
+                <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm hover-lift reveal">
+                    <div class="text-xs font-semibold text-slate-500 uppercase">Present Today</div>
+                    <div class="text-3xl font-extrabold text-indigo-600 mt-1">${todayAtt.length}</div>
+                    <div class="text-xs text-amber-600 mt-2 font-medium">${lateToday} Late Arrivals</div>
+                </div>
+                <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm hover-lift reveal">
+                    <div class="text-xs font-semibold text-slate-500 uppercase">Admin Accounts</div>
+                    <div class="text-3xl font-extrabold text-slate-900 mt-1">${state.admins.length}</div>
+                    <div class="text-xs text-slate-500 mt-2 font-medium">${state.departments.length} Departments</div>
+                </div>
+                <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm hover-lift reveal">
+                    <div class="text-xs font-semibold text-slate-500 uppercase">Fines (This Month)</div>
+                    <div class="text-3xl font-extrabold text-rose-600 mt-1">${formatINR(monthFines)}</div>
+                    <div class="text-xs text-slate-500 mt-2 font-medium">Auto-deducted in payroll</div>
+                </div>
+            </div>
+
+            <div class="grid lg:grid-cols-2 gap-6">
+                <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm reveal">
+                    <h3 class="font-bold text-slate-900 mb-4 flex items-center justify-between">
+                        <span>Live Worker Geofence Status</span>
+                        <button onclick="setTab('live_map')" class="text-xs text-indigo-600 font-semibold hover:underline">View Map →</button>
+                    </h3>
+                    <div class="space-y-3">
+                        ${state.workers.length ? state.workers.map(w => `
+                            <div class="flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-100 hover-lift">
+                                <div>
+                                    <div class="font-semibold text-sm text-slate-900">${w.name} <span class="text-xs text-slate-400">(${w.id})</span></div>
+                                    <div class="text-xs text-slate-500">${w.role === 'field' ? 'Field Worker' : 'Office Staff'} • ${w.lastLat != null ? `${w.distanceMeters}m from HQ` : 'No GPS shared yet'}</div>
+                                </div>
+                                <span class="px-2.5 py-1 rounded-full text-xs font-semibold ${
+                                    w.lastLat == null ? 'bg-slate-200 text-slate-600' :
+                                    w.insideGeofence ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
+                                }">
+                                    ${w.lastLat == null ? 'Awaiting GPS' : (w.insideGeofence ? 'Inside HQ' : 'Outside HQ')}
+                                </span>
+                            </div>
+                        `).join('') : `<p class="text-sm text-slate-500 py-4 text-center">No workers added yet. Add your first worker in <b>Workers & OT</b>.</p>`}
+                    </div>
+                </div>
+
+                <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm reveal">
+                    <h3 class="font-bold text-slate-900 mb-4 flex items-center justify-between">
+                        <span>Recent Attendance Logs</span>
+                        <button onclick="setTab('attendance')" class="text-xs text-indigo-600 font-semibold hover:underline">All Logs →</button>
+                    </h3>
+                    <div class="space-y-2.5">
+                        ${state.attendance.length ? state.attendance.slice(-5).reverse().map(a => `
+                            <div class="flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-100 hover-lift">
+                                <div>
+                                    <div class="font-semibold text-sm text-slate-800">${a.workerName}</div>
+                                    <div class="text-xs text-slate-500">${a.date} • In: ${a.checkIn}${a.checkOut ? ' • Out: ' + a.checkOut : ''}</div>
+                                </div>
+                                <span class="px-2.5 py-1 rounded-full text-xs font-semibold ${a.status === 'Late' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}">
+                                    ${a.status}
+                                </span>
+                            </div>
+                        `).join('') : `<p class="text-sm text-slate-500 py-4 text-center">No attendance logs recorded yet.</p>`}
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        function renderAdminLiveMap() {
+            const trackedWorkers = state.workers.filter(w => w.lastLat != null && w.lastLng != null);
+            return `
+            <div class="flex flex-wrap items-center justify-between gap-4 mb-5">
+                <div>
+                    <h1 class="text-2xl font-bold text-slate-900">Live Tracking & Geo-Fencing</h1>
+                    <p class="text-sm text-slate-500">Office HQ Radius: <b>${state.settings.geofenceRadius}m</b> (${Number(state.settings.hqLat).toFixed(4)}, ${Number(state.settings.hqLng).toFixed(4)})</p>
+                </div>
+                <button onclick="setTab('settings')" class="px-4 py-2 rounded-xl bg-slate-900 text-white text-sm font-semibold flex items-center gap-2 transition hover-lift">
+                    <i data-lucide="sliders" class="w-4 h-4"></i> Edit HQ Geofence
+                </button>
+            </div>
+            <div class="grid lg:grid-cols-3 gap-6">
+                <div class="lg:col-span-2 bg-white rounded-2xl p-3 border border-slate-200 shadow-sm reveal">
+                    <div id="admin-leaflet-map" class="w-full h-[460px] rounded-xl bg-slate-100"></div>
+                </div>
+                <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm max-h-[486px] overflow-y-auto reveal">
+                    <h3 class="font-bold text-slate-900 mb-3">Live GPS Workers (${trackedWorkers.length} / ${state.workers.length})</h3>
+                    <div class="space-y-3">
+                        ${state.workers.length ? state.workers.map(w => {
+                            const hasGps = w.lastLat != null && w.lastLng != null;
+                            return `
+                            <div class="p-3 rounded-xl border border-slate-200 hover:border-indigo-300 transition ${hasGps ? 'cursor-pointer hover-lift' : 'opacity-70'}"
+                                 ${hasGps ? `onclick="focusWorkerOnMap(${w.lastLat}, ${w.lastLng})"` : ''}>
+                                <div class="flex items-center justify-between mb-1">
+                                    <span class="font-semibold text-sm text-slate-900">${w.name}</span>
+                                    <span class="w-2.5 h-2.5 rounded-full ${!hasGps ? 'bg-slate-300' : (w.insideGeofence ? 'bg-emerald-500' : 'bg-amber-500')}"></span>
+                                </div>
+                                <div class="text-xs text-slate-500 mb-1">${w.id} • ${w.role.toUpperCase()}</div>
+                                ${hasGps ? `
+                                    <div class="text-xs font-medium ${w.insideGeofence ? 'text-emerald-700' : 'text-amber-700'}">
+                                        ${w.insideGeofence ? 'Inside Geofence' : 'Outside Geofence'} (${w.distanceMeters}m)
+                                    </div>
+                                    <div class="text-[11px] text-slate-400 mt-1">Lat: ${Number(w.lastLat).toFixed(5)}, Lng: ${Number(w.lastLng).toFixed(5)}</div>
+                                ` : `<div class="text-xs text-slate-400">Waiting for worker to share live GPS</div>`}
+                            </div>`;
+                        }).join('') : `<p class="text-xs text-slate-500 text-center py-6">No workers added yet.</p>`}
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        function initAdminMap() {
+            const el = document.getElementById('admin-leaflet-map');
+            if (!el || !window.L) return;
+            if (mapInstance) { mapInstance.remove(); mapInstance = null; }
+            const { hqLat, hqLng, geofenceRadius } = state.settings;
+            mapInstance = L.map(el).setView([hqLat, hqLng], 15);
+            addCartoTileLayer(mapInstance);
+
+            L.circle([hqLat, hqLng], {
+                color: '#4f46e5', fillColor: '#6366f1', fillOpacity: 0.15, radius: geofenceRadius
+            }).addTo(mapInstance).bindPopup(`<b>Office HQ Geofence</b><br>Radius: ${geofenceRadius}m`);
+
+            L.marker([hqLat, hqLng]).addTo(mapInstance).bindPopup(`<b>${state.settings.companyName} HQ</b>`);
+
+            state.workers.forEach(w => {
+                if (w.lastLat == null || w.lastLng == null) return;
+                const dist = getDistanceMeters(hqLat, hqLng, w.lastLat, w.lastLng);
+                const color = dist <= geofenceRadius ? '#10b981' : '#f59e0b';
+                L.circleMarker([w.lastLat, w.lastLng], {
+                    radius: 9, fillColor: color, color: '#fff', weight: 2, fillOpacity: 0.95
+                }).addTo(mapInstance).bindPopup(`<b>${w.name}</b> (${w.id})<br>${dist <= geofenceRadius ? 'Inside HQ' : 'Outside HQ'} • ${dist}m`);
+            });
+        }
+
+        function focusWorkerOnMap(lat, lng) {
+            if (mapInstance && lat != null && lng != null) mapInstance.setView([lat, lng], 16);
+        }
+
+        function renderAdminWorkersAndDepts() {
+            return `
+            <div class="flex flex-wrap items-center justify-between gap-4 mb-6">
+                <div>
+                    <h1 class="text-2xl font-bold text-slate-900">Workers, Departments & Overtime Rates</h1>
+                    <p class="text-sm text-slate-500">Create departments, assign Worker IDs, toggle OT eligibility, and customize hourly/OT rates</p>
+                </div>
+                <div class="flex gap-2">
+                    <button onclick="openAddDeptModal()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-sm font-semibold flex items-center gap-2 transition hover-lift">
+                        <i data-lucide="building-2" class="w-4 h-4"></i> + Department
+                    </button>
+                    <button onclick="openAddWorkerModal()" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold flex items-center gap-2 transition hover-lift">
+                        <i data-lucide="user-plus" class="w-4 h-4"></i> + Add Worker
+                    </button>
+                </div>
+            </div>
+
+            ${state.departments.length ? `
+            <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+                ${state.departments.map(d => {
+                    const count = state.workers.filter(w => w.departmentId === d.id).length;
+                    return `
+                    <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm hover-lift reveal">
+                        <div class="flex items-start justify-between">
+                            <div>
+                                <div class="font-bold text-slate-900">${d.name}</div>
+                                <div class="text-xs text-slate-500 mt-0.5">${d.description || 'Department'}</div>
+                            </div>
+                            <button onclick="deleteDepartment('${d.id}')" class="text-slate-400 hover:text-rose-500 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                        </div>
+                        <div class="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
+                            <span class="font-semibold text-indigo-600">${count} Workers</span>
+                            <span class="text-slate-400">Head: ${d.head || '—'}</span>
+                        </div>
+                    </div>`;
+                }).join('')}
+            </div>` : `
+            <div class="bg-white rounded-2xl p-5 border border-dashed border-slate-300 text-center text-sm text-slate-500 mb-6">
+                No departments created yet. Click <b>+ Department</b> to organize your workforce.
+            </div>`}
+
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-x-auto reveal">
+                ${state.workers.length ? `
+                <table class="w-full text-sm text-left">
+                    <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b border-slate-200">
+                        <tr>
+                            <th class="px-4 py-3">ID & Name</th>
+                            <th class="px-4 py-3">Department</th>
+                            <th class="px-4 py-3">Salary / Mo</th>
+                            <th class="px-4 py-3">OT Eligible?</th>
+                            <th class="px-4 py-3">Base Hr (₹)</th>
+                            <th class="px-4 py-3">OT Rate (₹/hr)</th>
+                            <th class="px-4 py-3">Weekly Off</th>
+                            <th class="px-4 py-3 text-right">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        ${state.workers.map(w => `
+                        <tr class="hover:bg-slate-50 transition">
+                            <td class="px-4 py-3">
+                                <div class="font-semibold text-slate-900">${w.name}</div>
+                                <div class="text-xs text-slate-500">${w.id} • ${w.role.toUpperCase()} • PW: ${w.password}</div>
+                            </td>
+                            <td class="px-4 py-3">
+                                ${state.departments.length ? `
+                                <select onchange="transferWorker('${w.id}', this.value)" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white">
+                                    <option value="">Unassigned</option>
+                                    ${state.departments.map(d => `<option value="${d.id}" ${w.departmentId === d.id ? 'selected' : ''}>${d.name}</option>`).join('')}
+                                </select>` : `<span class="text-xs text-slate-400">Unassigned</span>`}
+                            </td>
+                            <td class="px-4 py-3 font-semibold text-slate-800">${formatINR(w.salary)}</td>
+                            <td class="px-4 py-3">
+                                <button onclick="toggleWorkerOvertime('${w.id}')" class="px-2.5 py-1 rounded-full text-xs font-semibold transition ${
+                                    w.overtimeEligible !== false ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'
+                                }">${w.overtimeEligible !== false ? 'Yes ✓' : 'No'}</button>
+                            </td>
+                            <td class="px-4 py-3">
+                                <input type="number" value="${w.baseHourlyRate || 0}" onchange="updateWorkerRate('${w.id}', 'baseHourlyRate', this.value)" class="w-20 px-2 py-1 text-xs rounded-lg border border-slate-200">
+                            </td>
+                            <td class="px-4 py-3">
+                                <input type="number" value="${w.customOvertimeRate || 0}" onchange="updateWorkerRate('${w.id}', 'customOvertimeRate', this.value)" class="w-20 px-2 py-1 text-xs rounded-lg border border-slate-200 ${w.overtimeEligible === false ? 'opacity-40' : ''}" ${w.overtimeEligible === false ? 'disabled' : ''}>
+                            </td>
+                            <td class="px-4 py-3">
+                                <select onchange="updateWorkerWeeklyOff('${w.id}', this.value)" class="text-xs px-2 py-1 rounded-lg border border-slate-200 bg-white">
+                                    ${DAYS_OF_WEEK.map(day => `<option value="${day}" ${w.weeklyOff === day ? 'selected' : ''}>${day}</option>`).join('')}
+                                </select>
+                            </td>
+                            <td class="px-4 py-3 text-right">
+                                <button onclick="deleteWorker('${w.id}')" class="text-rose-500 hover:text-rose-700 text-xs font-semibold px-2 py-1">Remove</button>
+                            </td>
+                        </tr>`).join('')}
+                    </tbody>
+                </table>` : `<div class="p-10 text-center text-slate-500 text-sm">No workers added yet. Click <b>+ Add Worker</b> above.</div>`}
+            </div>`;
+        }
+
+        async function toggleWorkerOvertime(workerId) {
+            const w = state.workers.find(x => x.id === workerId);
+            if (!w) return;
+            w.overtimeEligible = (w.overtimeEligible === false);
+            await cloudSet('workers', workerId, w);
+            showToast(`${w.name} overtime eligibility: ${w.overtimeEligible ? 'Enabled' : 'Disabled'}`, 'info');
+            renderApp();
+        }
+
+        async function updateWorkerRate(workerId, field, value) {
+            const w = state.workers.find(x => x.id === workerId);
+            if (!w) return;
+            w[field] = Number(value) || 0;
+            await cloudSet('workers', workerId, w);
+            showToast(`Updated ${w.name}'s rate`, 'success');
+        }
+
+        async function transferWorker(workerId, newDeptId) {
+            const w = state.workers.find(x => x.id === workerId);
+            if (!w) return;
+            w.departmentId = newDeptId;
+            await cloudSet('workers', workerId, w);
+            showToast(`Transferred ${w.name}`, 'success');
+            renderApp();
+        }
+
+        async function updateWorkerWeeklyOff(workerId, day) {
+            const w = state.workers.find(x => x.id === workerId);
+            if (!w) return;
+            w.weeklyOff = day;
+            await cloudSet('workers', workerId, w);
+            showToast(`${w.name}'s weekly off set to ${day}`, 'success');
+        }
+
+        function openAddDeptModal() {
+            openModal(`
+                <div class="p-6">
+                    <h3 class="text-lg font-bold text-slate-900 mb-4">Create New Department</h3>
+                    <form onsubmit="submitNewDept(event)" class="space-y-4">
+                        <input id="dept-name" required placeholder="Department Name" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <input id="dept-head" placeholder="Department Head (optional)" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <input id="dept-desc" placeholder="Short description" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <div class="flex justify-end gap-2 pt-2">
+                            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-sm font-medium">Cancel</button>
+                            <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">Create</button>
+                        </div>
+                    </form>
+                </div>`);
+        }
+
+        async function submitNewDept(e) {
+            e.preventDefault();
+            const dept = {
+                id: 'dept-' + Date.now(),
+                name: document.getElementById('dept-name').value.trim(),
+                head: document.getElementById('dept-head').value.trim() || 'Admin',
+                description: document.getElementById('dept-desc').value.trim()
+            };
+            state.departments.push(dept);
+            await cloudSet('departments', dept.id, dept);
+            closeModal(); showToast('Department created!', 'success'); renderApp();
+        }
+
+        async function deleteDepartment(id) {
+            state.departments = state.departments.filter(d => d.id !== id);
+            state.workers.forEach(w => { if (w.departmentId === id) { w.departmentId = ''; cloudSet('workers', w.id, w); } });
+            await cloudDelete('departments', id);
+            showToast('Department removed.', 'info'); renderApp();
+        }
+
+        function openAddWorkerModal() {
+            openModal(`
+                <div class="p-6">
+                    <h3 class="text-lg font-bold text-slate-900 mb-4">Add New Worker (Assign ID)</h3>
+                    <form onsubmit="submitNewWorker(event)" class="space-y-3">
+                        <div class="grid grid-cols-2 gap-3">
+                            <input id="w-id" required placeholder="Worker ID (e.g., W-001)" class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                            <input id="w-pass" required placeholder="Password" class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        </div>
+                        <input id="w-name" required placeholder="Full Name" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <div class="grid grid-cols-2 gap-3">
+                            <select id="w-role" class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
+                                <option value="field">Field Worker</option>
+                                <option value="office">Office Staff</option>
+                            </select>
+                            <select id="w-dept" class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
+                                <option value="">No Department</option>
+                                ${state.departments.map(d => `<option value="${d.id}">${d.name}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="grid grid-cols-2 gap-3">
+                            <input id="w-salary" type="number" required placeholder="Monthly Salary (₹)" class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                            <select id="w-off" class="px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">
+                                ${DAYS_OF_WEEK.map(day => `<option value="${day}">${day}</option>`).join('')}
+                            </select>
+                        </div>
+                        <div class="grid grid-cols-3 gap-2 pt-1 items-center">
+                            <label class="flex items-center gap-1.5 text-xs font-medium text-slate-700">
+                                <input id="w-ot-elig" type="checkbox" checked class="rounded text-indigo-600"> OT Eligible
+                            </label>
+                            <input id="w-base-hr" type="number" placeholder="Base ₹/hr" class="px-3 py-2 rounded-xl border border-slate-200 text-xs">
+                            <input id="w-ot-rate" type="number" placeholder="OT ₹/hr" class="px-3 py-2 rounded-xl border border-slate-200 text-xs">
+                        </div>
+                        <div class="flex justify-end gap-2 pt-3">
+                            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-sm font-medium">Cancel</button>
+                            <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">Add Worker</button>
+                        </div>
+                    </form>
+                </div>`);
+        }
+
+        async function submitNewWorker(e) {
+            e.preventDefault();
+            const id = document.getElementById('w-id').value.trim().toUpperCase();
+            if (state.workers.some(w => w.id === id)) { showToast('Worker ID already exists!', 'error'); return; }
+            const worker = {
+                id,
+                name: document.getElementById('w-name').value.trim(),
+                password: document.getElementById('w-pass').value.trim(),
+                role: document.getElementById('w-role').value,
+                departmentId: document.getElementById('w-dept').value,
+                salary: Number(document.getElementById('w-salary').value) || 0,
+                weeklyOff: document.getElementById('w-off').value,
+                overtimeEligible: document.getElementById('w-ot-elig').checked,
+                baseHourlyRate: Number(document.getElementById('w-base-hr').value) || 0,
+                customOvertimeRate: Number(document.getElementById('w-ot-rate').value) || 0,
+                customHolidays: [],
+                lastLat: null, lastLng: null, insideGeofence: null, distanceMeters: null
+            };
+            state.workers.push(worker);
+            await cloudSet('workers', id, worker);
+            closeModal(); showToast(`Added worker ${id}!`, 'success'); renderApp();
+        }
+
+        async function deleteWorker(id) {
+            state.workers = state.workers.filter(w => w.id !== id);
+            await cloudDelete('workers', id);
+            showToast('Worker removed.', 'info'); renderApp();
+        }
+
+        function renderAdminManagement() {
+            return `
+            <div class="flex flex-wrap items-center justify-between gap-4 mb-6">
+                <div>
+                    <h1 class="text-2xl font-bold text-slate-900">Manage Admin Accounts</h1>
+                    <p class="text-sm text-slate-500">Add or remove additional administrators</p>
+                </div>
+                <button onclick="openAddAdminModal()" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold flex items-center gap-2 transition hover-lift">
+                    <i data-lucide="user-plus" class="w-4 h-4"></i> + Add Admin
+                </button>
+            </div>
+            <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                ${state.admins.map(a => `
+                    <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm hover-lift reveal">
+                        <div class="flex items-center justify-between mb-2">
+                            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold ${a.primary ? 'bg-indigo-100 text-indigo-700' : 'bg-emerald-100 text-emerald-700'}">
+                                ${a.roleLabel || 'Admin'}
+                            </span>
+                            ${a.primary ? `<span class="text-[11px] font-bold text-slate-400">PRIMARY</span>` : `<button onclick="deleteAdmin('${a.id}')" class="text-rose-500 text-xs font-semibold">Remove</button>`}
+                        </div>
+                        <h3 class="text-lg font-bold text-slate-900">${a.name}</h3>
+                        <p class="text-xs text-slate-500 mt-1">Login ID: <b class="text-slate-700">${a.id}</b></p>
+                    </div>
+                `).join('')}
+            </div>`;
+        }
+
+        function openAddAdminModal() {
+            openModal(`
+                <div class="p-6">
+                    <h3 class="text-lg font-bold text-slate-900 mb-4">Create New Admin Account</h3>
+                    <form onsubmit="submitNewAdmin(event)" class="space-y-3">
+                        <input id="adm-name" required placeholder="Full Name" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <input id="adm-id" required placeholder="Admin Login ID" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <input id="adm-pass" type="password" required placeholder="Password" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <input id="adm-role" placeholder="Role Label (e.g., HR Manager)" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <div class="flex justify-end gap-2 pt-2">
+                            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-sm font-medium">Cancel</button>
+                            <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">Add Admin</button>
+                        </div>
+                    </form>
+                </div>`);
+        }
+
+        async function submitNewAdmin(e) {
+            e.preventDefault();
+            const id = document.getElementById('adm-id').value.trim();
+            if (state.admins.some(a => a.id.toLowerCase() === id.toLowerCase())) { showToast('Admin ID already exists!', 'error'); return; }
+            const adm = {
+                id,
+                name: document.getElementById('adm-name').value.trim(),
+                password: document.getElementById('adm-pass').value.trim(),
+                roleLabel: document.getElementById('adm-role').value.trim() || 'Secondary Admin',
+                primary: false
+            };
+            state.admins.push(adm);
+            await cloudSet('admins', id, adm);
+            closeModal(); showToast(`Admin "${id}" created!`, 'success'); renderApp();
+        }
+
+        async function deleteAdmin(id) {
+            if (session.user.id === id) { showToast('Cannot remove currently signed-in admin.', 'warning'); return; }
+            state.admins = state.admins.filter(a => a.id !== id);
+            await cloudDelete('admins', id);
+            showToast('Admin removed.', 'info'); renderApp();
+        }
+
+        function renderAdminAttendance() {
+            const logs = [...state.attendance].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 60);
+            return `
+            <div class="mb-6">
+                <h1 class="text-2xl font-bold text-slate-900">Attendance & Face Capture Logs</h1>
+                <p class="text-sm text-slate-500">Live webcam selfie logs with clock-in/out & geofence verification</p>
+            </div>
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-x-auto reveal">
+                ${logs.length ? `
+                <table class="w-full text-sm text-left">
+                    <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b">
+                        <tr>
+                            <th class="px-4 py-3">Selfie</th>
+                            <th class="px-4 py-3">Worker</th>
+                            <th class="px-4 py-3">Date</th>
+                            <th class="px-4 py-3">In / Out</th>
+                            <th class="px-4 py-3">Status</th>
+                            <th class="px-4 py-3">Geofence</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        ${logs.map(a => `
+                        <tr>
+                            <td class="px-4 py-2.5">
+                                ${a.photo
+                                    ? `<img src="${a.photo}" class="w-10 h-10 rounded-full object-cover border border-slate-200" />`
+                                    : `<div class="w-10 h-10 rounded-full bg-indigo-100 text-indigo-700 font-bold text-xs flex items-center justify-center">${(a.workerName || 'W').slice(0,2).toUpperCase()}</div>`}
+                            </td>
+                            <td class="px-4 py-2.5 font-semibold text-slate-800">${a.workerName}<div class="text-xs text-slate-400 font-normal">${a.workerId}</div></td>
+                            <td class="px-4 py-2.5">${a.date}</td>
+                            <td class="px-4 py-2.5 font-medium">${a.checkIn}${a.checkOut ? ` → ${a.checkOut}` : ''}</td>
+                            <td class="px-4 py-2.5"><span class="px-2.5 py-0.5 rounded-full text-xs font-semibold ${a.status === 'Late' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}">${a.status}</span></td>
+                            <td class="px-4 py-2.5 text-xs ${a.insideGeofence == null ? 'text-slate-400' : (a.insideGeofence ? 'text-emerald-600' : 'text-amber-600')} font-medium">
+                                ${a.insideGeofence == null ? 'No GPS' : (a.insideGeofence ? 'Inside HQ' : 'Outside HQ')}
+                            </td>
+                        </tr>`).join('')}
+                    </tbody>
+                </table>` : `<div class="p-10 text-center text-slate-500 text-sm">No attendance logs recorded yet.</div>`}
+            </div>`;
+        }
+
+        function renderAdminLeavesAndFines() {
+            const hasWorkers = state.workers.length > 0;
+            return `
+            <div class="flex flex-wrap items-center justify-between gap-4 mb-6">
+                <div>
+                    <h1 class="text-2xl font-bold text-slate-900">Unpaid Leaves & Fines</h1>
+                    <p class="text-sm text-slate-500">Automatically deducted in Salary Calculator</p>
+                </div>
+                <div class="flex gap-2">
+                    <button onclick="${hasWorkers ? 'openAddLeaveModal()' : "showToast('Add a worker first!','warning')"}" class="px-4 py-2 rounded-xl bg-amber-500 text-white text-sm font-semibold">+ Unpaid Leave</button>
+                    <button onclick="${hasWorkers ? 'openAddFineModal()' : "showToast('Add a worker first!','warning')"}" class="px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-semibold">+ Add Fine</button>
+                </div>
+            </div>
+            <div class="grid lg:grid-cols-2 gap-6">
+                <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm reveal">
+                    <h3 class="font-bold text-slate-900 mb-3">Unpaid Leaves (${state.leaves.length})</h3>
+                    <div class="space-y-2.5">
+                        ${state.leaves.length ? state.leaves.map(l => `
+                            <div class="flex items-center justify-between p-3 rounded-xl bg-amber-50/70 border border-amber-100">
+                                <div><div class="font-semibold text-sm">${l.workerName} (${l.date})</div><div class="text-xs text-slate-600">${l.reason}</div></div>
+                                <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-200 text-amber-900">${l.type}</span>
+                            </div>`).join('') : `<p class="text-sm text-slate-500 py-4 text-center">No unpaid leaves.</p>`}
+                    </div>
+                </div>
+                <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm reveal">
+                    <h3 class="font-bold text-slate-900 mb-3">Fines (${state.fines.length})</h3>
+                    <div class="space-y-2.5 max-h-96 overflow-y-auto">
+                        ${state.fines.length ? [...state.fines].reverse().map(f => `
+                            <div class="flex items-center justify-between p-3 rounded-xl bg-rose-50/70 border border-rose-100">
+                                <div><div class="font-semibold text-sm">${f.workerName} (${f.date})</div><div class="text-xs text-slate-600">${f.reason}</div></div>
+                                <span class="font-bold text-sm text-rose-700">${formatINR(f.amount)}</span>
+                            </div>`).join('') : `<p class="text-sm text-slate-500 py-4 text-center">No fines recorded.</p>`}
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        function openAddLeaveModal() {
+            openModal(`
+                <div class="p-6">
+                    <h3 class="text-lg font-bold text-slate-900 mb-4">Record Unpaid Leave</h3>
+                    <form onsubmit="submitLeave(event)" class="space-y-3">
+                        <select id="lv-worker" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">${state.workers.map(w => `<option value="${w.id}">${w.name} (${w.id})</option>`).join('')}</select>
+                        <input id="lv-date" type="date" value="${TODAY_STR()}" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <input id="lv-reason" required placeholder="Reason" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <div class="flex justify-end gap-2 pt-2">
+                            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-sm">Cancel</button>
+                            <button type="submit" class="px-4 py-2 rounded-xl bg-amber-500 text-white text-sm font-semibold">Save</button>
+                        </div>
+                    </form>
+                </div>`);
+        }
+
+        async function submitLeave(e) {
+            e.preventDefault();
+            const w = state.workers.find(x => x.id === document.getElementById('lv-worker').value);
+            if (!w) return;
+            const lv = { id: 'lv-' + Date.now(), workerId: w.id, workerName: w.name, date: document.getElementById('lv-date').value, reason: document.getElementById('lv-reason').value.trim(), type: 'Unpaid', status: 'Approved' };
+            state.leaves.push(lv);
+            await cloudSet('leaves', lv.id, lv);
+            closeModal(); showToast('Unpaid leave recorded!', 'success'); renderApp();
+        }
+
+        function openAddFineModal() {
+            openModal(`
+                <div class="p-6">
+                    <h3 class="text-lg font-bold text-slate-900 mb-4">Create Manual Fine</h3>
+                    <form onsubmit="submitFine(event)" class="space-y-3">
+                        <select id="fn-worker" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white">${state.workers.map(w => `<option value="${w.id}">${w.name} (${w.id})</option>`).join('')}</select>
+                        <input id="fn-date" type="date" value="${TODAY_STR()}" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <input id="fn-amount" type="number" required value="${state.settings.lateFineAmount}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <input id="fn-reason" required placeholder="Reason" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <div class="flex justify-end gap-2 pt-2">
+                            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-sm">Cancel</button>
+                            <button type="submit" class="px-4 py-2 rounded-xl bg-rose-600 text-white text-sm font-semibold">Apply</button>
+                        </div>
+                    </form>
+                </div>`);
+        }
+
+        async function submitFine(e) {
+            e.preventDefault();
+            const w = state.workers.find(x => x.id === document.getElementById('fn-worker').value);
+            if (!w) return;
+            const fn = { id: 'fn-' + Date.now(), workerId: w.id, workerName: w.name, date: document.getElementById('fn-date').value, amount: Number(document.getElementById('fn-amount').value), reason: document.getElementById('fn-reason').value.trim(), type: 'manual' };
+            state.fines.push(fn);
+            await cloudSet('fines', fn.id, fn);
+            closeModal(); showToast('Fine applied!', 'success'); renderApp();
+        }
+
+        function renderAdminHolidays() {
+            return `
+            <div class="flex flex-wrap items-center justify-between gap-4 mb-6">
+                <div><h1 class="text-2xl font-bold text-slate-900">Holidays & Custom Weekly Offs</h1></div>
+                <button onclick="openAddHolidayModal()" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">+ Add Holiday</button>
+            </div>
+            <div class="grid md:grid-cols-2 gap-6">
+                <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm reveal">
+                    <h3 class="font-bold text-slate-900 mb-3">Company Holidays</h3>
+                    <div class="space-y-2.5">
+                        ${state.holidays.length ? state.holidays.map(h => `
+                            <div class="flex items-center justify-between p-3 rounded-xl bg-slate-50">
+                                <div><div class="font-semibold text-sm">${h.title}</div><div class="text-xs text-slate-500">${h.date}</div></div>
+                                <button onclick="deleteHoliday('${h.id}')" class="text-rose-500 text-xs font-semibold">Delete</button>
+                            </div>`).join('') : `<p class="text-sm text-slate-500 py-4 text-center">No holidays added yet.</p>`}
+                    </div>
+                </div>
+                <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm reveal">
+                    <h3 class="font-bold text-slate-900 mb-3">Per-Worker Weekly Off</h3>
+                    <div class="space-y-2.5">
+                        ${state.workers.length ? state.workers.map(w => `
+                            <div class="flex items-center justify-between p-2.5 rounded-xl bg-slate-50">
+                                <span class="text-sm font-medium">${w.name}</span>
+                                <select onchange="updateWorkerWeeklyOff('${w.id}', this.value)" class="text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white">
+                                    ${DAYS_OF_WEEK.map(day => `<option value="${day}" ${w.weeklyOff === day ? 'selected' : ''}>${day}</option>`).join('')}
+                                </select>
+                            </div>`).join('') : `<p class="text-sm text-slate-500 py-4 text-center">Add workers first.</p>`}
+                    </div>
+                </div>
+            </div>`;
+        }
+
+        function openAddHolidayModal() {
+            openModal(`
+                <div class="p-6">
+                    <h3 class="text-lg font-bold text-slate-900 mb-4">Add Holiday</h3>
+                    <form onsubmit="submitHoliday(event)" class="space-y-3">
+                        <input id="h-title" required placeholder="Holiday Name" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <input id="h-date" type="date" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <div class="flex justify-end gap-2 pt-2">
+                            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-sm">Cancel</button>
+                            <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">Add</button>
+                        </div>
+                    </form>
+                </div>`);
+        }
+
+        async function submitHoliday(e) {
+            e.preventDefault();
+            const hol = { id: 'hol-' + Date.now(), title: document.getElementById('h-title').value.trim(), date: document.getElementById('h-date').value, scope: 'All' };
+            state.holidays.push(hol);
+            await cloudSet('holidays', hol.id, hol);
+            closeModal(); showToast('Holiday added!', 'success'); renderApp();
+        }
+
+        async function deleteHoliday(id) {
+            state.holidays = state.holidays.filter(h => h.id !== id);
+            await cloudDelete('holidays', id);
+            renderApp();
+        }
+
+        function renderAdminPayroll() {
+            return `
+            <div class="flex flex-wrap items-center justify-between gap-4 mb-6">
+                <div><h1 class="text-2xl font-bold text-slate-900">Salary Calculator (INR ₹)</h1></div>
+                <input type="month" value="${selectedPayrollMonth}" onchange="selectedPayrollMonth=this.value;renderApp();" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-sm font-medium">
+            </div>
+            <div class="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-x-auto reveal">
+                ${state.workers.length ? `
+                <table class="w-full text-sm text-left">
+                    <thead class="bg-slate-50 text-xs uppercase text-slate-500 border-b">
+                        <tr><th class="px-4 py-3">Worker</th><th class="px-4 py-3">Base Salary</th><th class="px-4 py-3">Present</th><th class="px-4 py-3">Unpaid Leave</th><th class="px-4 py-3">Fines</th><th class="px-4 py-3">Overtime</th><th class="px-4 py-3 text-right">Net Payable</th></tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        ${state.workers.map(w => {
+                            const c = calculateWorkerSalary(w, selectedPayrollMonth);
+                            return `<tr class="hover:bg-slate-50">
+                                <td class="px-4 py-3 font-semibold">${w.name}<div class="text-xs text-slate-400 font-normal">${w.id}</div></td>
+                                <td class="px-4 py-3">${formatINR(c.baseSalary)}</td>
+                                <td class="px-4 py-3">${c.presentDays} / ${c.workingDays}</td>
+                                <td class="px-4 py-3 text-amber-600">-${formatINR(c.unpaidDeduction)}</td>
+                                <td class="px-4 py-3 text-rose-600">-${formatINR(c.totalFines)}</td>
+                                <td class="px-4 py-3 ${c.overtimeEligible ? 'text-emerald-600' : 'text-slate-400'}">${c.overtimeEligible ? `+${formatINR(c.overtimePay)}` : 'N/A'}</td>
+                                <td class="px-4 py-3 text-right font-extrabold text-indigo-700">${formatINR(c.netSalary)}</td>
+                            </tr>`;
+                        }).join('')}
+                    </tbody>
+                </table>` : `<div class="p-10 text-center text-slate-500 text-sm">No workers added yet.</div>`}
+            </div>`;
+        }
+
+        function renderAdminNotices() {
+            return `
+            <div class="flex flex-wrap items-center justify-between gap-4 mb-6">
+                <div><h1 class="text-2xl font-bold text-slate-900">Notice Board Manager</h1></div>
+                <button onclick="openAddNoticeModal()" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">+ Post Notice</button>
+            </div>
+            <div class="space-y-4">
+                ${state.notices.length ? state.notices.map(n => `
+                    <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm flex items-start justify-between gap-4 reveal">
+                        <div><div class="text-xs font-semibold text-indigo-600 mb-1">${n.department} • ${n.date}</div><h3 class="font-bold text-slate-900">${n.title}</h3><p class="text-sm text-slate-600 mt-1">${n.body}</p></div>
+                        <button onclick="deleteNotice('${n.id}')" class="text-rose-500 text-xs font-semibold">Delete</button>
+                    </div>`).join('') : `<div class="bg-white rounded-2xl p-10 border border-dashed text-center text-slate-500 text-sm">No notices published yet.</div>`}
+            </div>`;
+        }
+
+        function openAddNoticeModal() {
+            openModal(`
+                <div class="p-6">
+                    <h3 class="text-lg font-bold text-slate-900 mb-4">Post Public Notice</h3>
+                    <form onsubmit="submitNotice(event)" class="space-y-3">
+                        <input id="n-title" required placeholder="Notice Title" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm">
+                        <textarea id="n-body" rows="3" required placeholder="Write announcement..." class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"></textarea>
+                        <select id="n-dept" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm bg-white"><option value="All">All Departments</option>${state.departments.map(d => `<option value="${d.name}">${d.name}</option>`).join('')}</select>
+                        <div class="flex justify-end gap-2 pt-2">
+                            <button type="button" onclick="closeModal()" class="px-4 py-2 rounded-xl bg-slate-100 text-sm">Cancel</button>
+                            <button type="submit" class="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold">Publish</button>
+                        </div>
+                    </form>
+                </div>`);
+        }
+
+        async function submitNotice(e) {
+            e.preventDefault();
+            const n = { id: 'not-' + Date.now(), title: document.getElementById('n-title').value.trim(), body: document.getElementById('n-body').value.trim(), department: document.getElementById('n-dept').value, date: TODAY_STR(), pinned: false };
+            state.notices.unshift(n);
+            await cloudSet('notices', n.id, n);
+            closeModal(); showToast('Notice published!', 'success'); renderApp();
+        }
+
+        async function deleteNotice(id) {
+            state.notices = state.notices.filter(n => n.id !== id);
+            await cloudDelete('notices', id);
+            renderApp();
+        }
+
+        function renderBackupPanel() {
+            const cutoff = daysAgoStr(90);
+            const att90 = state.attendance.filter(a => a.date >= cutoff);
+            const fines90 = state.fines.filter(f => f.date >= cutoff);
+            const leaves90 = state.leaves.filter(l => l.date >= cutoff);
+
+            return `
+            <div class="mb-6">
+                <h1 class="text-2xl font-bold text-slate-900">Master Admin PC Auto-Sync & 3-Month Data</h1>
+                <p class="text-sm text-slate-500">While this PC is off, worker attendance & GPS stay safely online in Firebase. When you turn this PC on, everything syncs automatically into your chosen local folder.</p>
+            </div>
+
+            <div class="grid lg:grid-cols-2 gap-6 mb-6">
+                <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4 reveal">
+                    <div class="flex items-center justify-between">
+                        <h3 class="font-bold text-slate-900 flex items-center gap-2"><i data-lucide="hard-drive" class="w-5 h-5 text-indigo-600"></i> Master PC Folder Auto-Sync</h3>
+                        <button onclick="togglePcAutoSync()" class="px-3 py-1 rounded-full text-xs font-bold transition ${pcSyncEnabled ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'}">
+                            Auto-Sync: ${pcSyncEnabled ? 'ON' : 'OFF'}
+                        </button>
+                    </div>
+
+                    <div class="grid grid-cols-2 gap-3 text-xs">
+                        <div class="p-3 rounded-xl bg-slate-50 border border-slate-100">
+                            <div class="text-slate-400 uppercase font-semibold mb-1">Online Cloud</div>
+                            <div class="font-bold ${isCloudConnected ? 'text-emerald-600' : 'text-amber-600'}">${isCloudConnected ? 'Firebase Connected' : 'Local Mode Only'}</div>
+                        </div>
+                        <div class="p-3 rounded-xl bg-slate-50 border border-slate-100">
+                            <div class="text-slate-400 uppercase font-semibold mb-1">Last Saved to PC</div>
+                            <div class="font-bold text-slate-800">${lastPcSyncTime || 'Not synced yet'}</div>
+                        </div>
+                    </div>
+
+                    ${!isFileSystemSupported ? `
+                        <div class="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                            <b>Browser Notice:</b> Direct PC folder auto-sync requires <b>Google Chrome</b> or <b>Microsoft Edge</b>. In Firefox/Safari, use the manual JSON/CSV download buttons on the right.
+                        </div>
+                    ` : `
+                        <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
+                            <div><b>Linked Folder:</b> ${masterFolderName ? `"${masterFolderName}"` : 'None linked yet'}</div>
+                            <div><b>Permission Status:</b> <span class="font-semibold ${pcFolderPermissionState === 'granted' ? 'text-emerald-600' : 'text-amber-600'}">${pcFolderPermissionState.toUpperCase()}</span></div>
+                            <div class="text-slate-500 pt-1">Files auto-written: <code>micro_attendance_master_db.json</code>, <code>attendance_last_3_months.json</code>, <code>attendance_export.csv</code></div>
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <button onclick="linkMasterPCFolder()" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold">
+                                ${masterFolderHandle ? 'Change PC Folder' : 'Link Master PC Folder'}
+                            </button>
+                            ${masterFolderHandle && pcFolderPermissionState !== 'granted' ? `
+                                <button onclick="reconnectMasterPCFolder()" class="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold">Reconnect Permission</button>
+                            ` : ''}
+                            ${masterFolderHandle && pcFolderPermissionState === 'granted' ? `
+                                <button onclick="writeAllDataToMasterPC(true)" class="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold">Sync Now to PC</button>
+                            ` : ''}
+                            ${masterFolderHandle ? `
+                                <button onclick="clearFolderHandleFromIDB()" class="px-3 py-2.5 rounded-xl bg-rose-50 text-rose-600 text-xs font-semibold hover:bg-rose-100">Unlink</button>
+                            ` : ''}
+                        </div>
+                    `}
+                </div>
+
+                <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm space-y-4 reveal">
+                    <h3 class="font-bold text-slate-900">Manual Backup & Restore</h3>
+                    <button onclick="exportJsonBackup()" class="w-full py-3 rounded-xl bg-indigo-600 text-white font-semibold text-sm flex items-center justify-center gap-2"><i data-lucide="download" class="w-4 h-4"></i> Download Full JSON Backup</button>
+                    <button onclick="exportAttendanceCSV()" class="w-full py-3 rounded-xl bg-emerald-600 text-white font-semibold text-sm flex items-center justify-center gap-2"><i data-lucide="file-spreadsheet" class="w-4 h-4"></i> Export Attendance CSV</button>
+                    <div class="pt-2 border-t border-slate-100">
+                        <label class="block text-xs font-semibold text-slate-500 mb-2">Restore / Import JSON Backup</label>
+                        <input type="file" accept=".json" onchange="importJsonBackup(event)" class="block w-full text-sm text-slate-500 file:mr-4 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-semibold file:bg-slate-900 file:text-white">
+                    </div>
+                </div>
+            </div>
+
+            <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm reveal">
+                <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
+                    <h3 class="font-bold text-slate-900">Last 3 Months Data Viewer (Since ${cutoff})</h3>
+                    <div class="flex gap-2 text-xs font-semibold">
+                        <span class="px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700">${att90.length} Attendance</span>
+                        <span class="px-2.5 py-1 rounded-full bg-rose-50 text-rose-700">${fines90.length} Fines</span>
+                        <span class="px-2.5 py-1 rounded-full bg-amber-50 text-amber-700">${leaves90.length} Leaves</span>
+                    </div>
+                </div>
+                <div class="overflow-x-auto max-h-72">
+                    ${att90.length ? `
+                    <table class="w-full text-xs text-left">
+                        <thead class="bg-slate-50 uppercase text-slate-500 border-b"><tr><th class="px-3 py-2">Date</th><th class="px-3 py-2">Worker</th><th class="px-3 py-2">In / Out</th><th class="px-3 py-2">Status</th></tr></thead>
+                        <tbody class="divide-y divide-slate-100">
+                            ${att90.slice().reverse().map(a => `<tr><td class="px-3 py-2">${a.date}</td><td class="px-3 py-2 font-medium">${a.workerName} (${a.workerId})</td><td class="px-3 py-2">${a.checkIn}${a.checkOut ? ' → ' + a.checkOut : ''}</td><td class="px-3 py-2">${a.status}</td></tr>`).join('')}
+                        </tbody>
+                    </table>` : `<p class="text-sm text-slate-500 py-6 text-center">No records in the last 90 days yet.</p>`}
+                </div>
+            </div>`;
+        }
+
+        function exportJsonBackup() {
+            const blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), ...state }, null, 2)], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `MicroAttendance_Backup_${TODAY_STR()}.json`;
+            a.click();
+            showToast('Backup downloaded!', 'success');
+        }
+
+        function exportAttendanceCSV() {
+            const rows = [['Date', 'Worker ID', 'Worker Name', 'Check-In', 'Check-Out', 'Status', 'Inside Geofence']];
+            state.attendance.forEach(a => rows.push([a.date, a.workerId, a.workerName, a.checkIn, a.checkOut || '', a.status, a.insideGeofence == null ? 'No GPS' : (a.insideGeofence ? 'Yes' : 'No')]));
+            const blob = new Blob([rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = `MicroAttendance_Report_${TODAY_STR()}.csv`;
+            a.click();
+            showToast('CSV exported!', 'success');
+        }
+
+        function importJsonBackup(event) {
+            const file = event.target.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = async (e) => {
+                try {
+                    const parsed = JSON.parse(e.target.result);
+                    if (!parsed.workers || !parsed.settings || !parsed.admins) throw new Error('Invalid');
+                    state = pruneOlderThan3Months(parsed);
+                    saveLocalState();
+                    showToast('Backup restored locally!', 'success');
+                    renderApp();
+                } catch { showToast('Invalid JSON backup file.', 'error'); }
+            };
+            reader.readAsText(file);
+        }
+
+        function renderAdminSettings() {
+            const s = state.settings;
+            return `
+            <div class="mb-6"><h1 class="text-2xl font-bold text-slate-900">Customizable Admin Variables</h1></div>
+            <form onsubmit="saveAdminSettings(event)" class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm max-w-3xl space-y-4 reveal">
+                <div><label class="block text-xs font-semibold text-slate-500 uppercase mb-1">Company Name</label><input id="set-company" value="${s.companyName}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"></div>
+                <div class="grid sm:grid-cols-3 gap-4">
+                    <div><label class="block text-xs font-semibold text-slate-500 uppercase mb-1">HQ Latitude</label><input id="set-lat" type="number" step="any" value="${s.hqLat}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"></div>
+                    <div><label class="block text-xs font-semibold text-slate-500 uppercase mb-1">HQ Longitude</label><input id="set-lng" type="number" step="any" value="${s.hqLng}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"></div>
+                    <div><label class="block text-xs font-semibold text-slate-500 uppercase mb-1">Geofence Radius (m)</label><input id="set-rad" type="number" value="${s.geofenceRadius}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"></div>
+                </div>
+                <div class="grid sm:grid-cols-3 gap-4">
+                    <div><label class="block text-xs font-semibold text-slate-500 uppercase mb-1">Shift Start Time</label><input id="set-start" type="time" value="${s.shiftStart}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"></div>
+                    <div><label class="block text-xs font-semibold text-slate-500 uppercase mb-1">Grace Period (min)</label><input id="set-grace" type="number" value="${s.graceMinutes}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"></div>
+                    <div><label class="block text-xs font-semibold text-slate-500 uppercase mb-1">Late Fine (₹)</label><input id="set-fine" type="number" value="${s.lateFineAmount}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-sm"></div>
+                </div>
+                <button type="submit" class="px-6 py-2.5 rounded-xl bg-indigo-600 text-white font-semibold text-sm">Save Variables</button>
+            </form>`;
+        }
+
+        async function saveAdminSettings(e) {
+            e.preventDefault();
+            state.settings.companyName = document.getElementById('set-company').value.trim();
+            state.settings.hqLat = Number(document.getElementById('set-lat').value);
+            state.settings.hqLng = Number(document.getElementById('set-lng').value);
+            state.settings.geofenceRadius = Number(document.getElementById('set-rad').value);
+            state.settings.shiftStart = document.getElementById('set-start').value;
+            state.settings.graceMinutes = Number(document.getElementById('set-grace').value);
+            state.settings.lateFineAmount = Number(document.getElementById('set-fine').value);
+            await cloudSet('settings', 'main', state.settings);
+            showToast('Admin variables saved!', 'success');
+        }
+
+        /* =========================================================================
+           9. WORKER & FIELD WORKER PORTAL (WATCHPOSITION + CLOCK IN/OUT)
+        ========================================================================= */
+        function renderWorkerLayout() {
+            const w = session.user;
+            const tabs = [
+                { id: 'worker_home', label: 'My Attendance', icon: 'camera' },
+                { id: 'field_gps', label: 'Field GPS Share', icon: 'navigation' },
+                { id: 'my_salary', label: 'Salary & Fines', icon: 'indian-rupee' },
+                { id: 'notices_view', label: 'Notices', icon: 'megaphone' }
+            ];
+            return `
+            <div class="min-h-screen bg-slate-50 flex flex-col">
+                <header class="bg-slate-900 text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-2 shadow">
+                    <div class="flex items-center gap-3">
+                        <div class="w-9 h-9 rounded-xl bg-emerald-600 flex items-center justify-center font-bold text-sm">${w.name.slice(0,2).toUpperCase()}</div>
+                        <div>
+                            <div class="font-bold text-sm">${w.name} • ${state.settings.companyName}</div>
+                            <div class="text-xs text-slate-400">${w.id} • ${w.role === 'field' ? 'Field Worker' : 'Office Staff'}</div>
+                        </div>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        ${renderCloudBadge()}
+                        <button onclick="logout()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-rose-600 text-xs font-semibold transition">Logout</button>
+                    </div>
+                </header>
+                <div class="bg-white border-b border-slate-200 px-4 flex gap-2 overflow-x-auto">
+                    ${tabs.map(t => `
+                        <button onclick="setTab('${t.id}')" class="flex items-center gap-2 px-4 py-3 text-sm font-semibold border-b-2 whitespace-nowrap transition ${
+                            activeTab === t.id ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-800'
+                        }"><i data-lucide="${t.icon}" class="w-4 h-4"></i> ${t.label}</button>
+                    `).join('')}
+                </div>
+                <main class="max-w-4xl w-full mx-auto p-4 sm:p-6 flex-1 tab-enter">
+                    ${activeTab === 'worker_home' ? renderWorkerAttendanceTab(w) :
+                      activeTab === 'field_gps' ? renderFieldWorkerGpsTab(w) :
+                      activeTab === 'my_salary' ? renderWorkerSalaryTab(w) :
+                      renderWorkerNoticesTab()}
+                </main>
+            </div>`;
+        }
+
+        function renderWorkerAttendanceTab(w) {
+            const todayRec = state.attendance.find(a => a.workerId === w.id && a.date === TODAY_STR());
+            const myLogs = state.attendance.filter(a => a.workerId === w.id).slice(-7).reverse();
+            return `
+            <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-sm mb-6 reveal">
+                <h2 class="text-xl font-bold text-slate-900 mb-1">Face Capture Attendance</h2>
+                <p class="text-sm text-slate-500 mb-4">ID: <b>${w.id}</b> • Shift starts at ${state.settings.shiftStart} (${state.settings.graceMinutes}m grace)</p>
+                ${todayRec ? `
+                    <div class="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 flex flex-wrap items-center justify-between gap-4">
+                        <div>
+                            <div class="font-bold">Checked In Today at ${todayRec.checkIn}${todayRec.checkOut ? ` • Out: ${todayRec.checkOut}` : ''}</div>
+                            <div class="text-xs mt-0.5">Status: ${todayRec.status} • Geofence: ${todayRec.insideGeofence == null ? 'No GPS' : (todayRec.insideGeofence ? 'Inside HQ' : 'Outside HQ')}</div>
+                        </div>
+                        <div class="flex items-center gap-3">
+                            ${todayRec.photo ? `<img src="${todayRec.photo}" class="w-12 h-12 rounded-full object-cover border-2 border-emerald-500">` : ''}
+                            ${!todayRec.checkOut ? `<button onclick="submitWorkerCheckOut('${todayRec.id}')" class="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold hover:bg-slate-800">Clock Out</button>` : ''}
+                        </div>
+                    </div>
+                ` : `
+                    <div class="grid sm:grid-cols-2 gap-4 items-center">
+                        <div class="bg-slate-900 rounded-2xl overflow-hidden aspect-video flex items-center justify-center relative">
+                            <video id="camera-preview" autoplay playsinline class="w-full h-full object-cover hidden"></video>
+                            <canvas id="camera-canvas" class="hidden"></canvas>
+                            <img id="captured-img" class="w-full h-full object-cover hidden" />
+                            <div id="camera-placeholder" class="text-slate-400 text-xs text-center p-4">Camera inactive.<br>Click "Start Camera" to capture live selfie.</div>
+                        </div>
+                        <div class="space-y-3">
+                            <button onclick="startCamera()" class="w-full py-2.5 rounded-xl bg-slate-900 text-white text-sm font-semibold">Start Camera</button>
+                            <button onclick="captureSelfie()" class="w-full py-2.5 rounded-xl bg-indigo-100 text-indigo-700 text-sm font-semibold">Capture Selfie</button>
+                            <button onclick="submitWorkerCheckIn()" class="w-full py-3 rounded-xl bg-emerald-600 text-white text-sm font-bold shadow-lg shadow-emerald-200">Clock In Now</button>
+                        </div>
+                    </div>
+                `}
+            </div>
+            <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm reveal">
+                <h3 class="font-bold text-slate-900 mb-3">My Recent Attendance</h3>
+                <div class="space-y-2">
+                    ${myLogs.length ? myLogs.map(a => `
+                        <div class="flex items-center justify-between p-3 rounded-xl bg-slate-50 text-sm">
+                            <span class="font-medium">${a.date} • In: ${a.checkIn}${a.checkOut ? ` / Out: ${a.checkOut}` : ''}</span>
+                            <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold ${a.status === 'Late' ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'}">${a.status}</span>
+                        </div>`).join('') : `<p class="text-sm text-slate-500">No attendance records yet.</p>`}
+                </div>
+            </div>`;
+        }
+
+        async function startCamera() {
+            const video = document.getElementById('camera-preview');
+            const placeholder = document.getElementById('camera-placeholder');
+            if (!video) return;
+            try {
+                cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+                video.srcObject = cameraStream;
+                video.classList.remove('hidden');
+                if (placeholder) placeholder.classList.add('hidden');
+            } catch (e) {
+                showToast('Camera access denied. Use HTTPS (Vercel/GitHub Pages) and allow camera.', 'error');
+            }
+        }
+
+        function stopCamera() {
+            if (cameraStream) { cameraStream.getTracks().forEach(t => t.stop()); cameraStream = null; }
+        }
+
+        function captureSelfie() {
+            const video = document.getElementById('camera-preview');
+            const canvas = document.getElementById('camera-canvas');
+            const img = document.getElementById('captured-img');
+            if (!video || !video.srcObject) { showToast('Start the camera first!', 'warning'); return; }
+            canvas.width = 240; canvas.height = 180;
+            canvas.getContext('2d').drawImage(video, 0, 0, 240, 180);
+            capturedPhotoDataUrl = canvas.toDataURL('image/jpeg', 0.55); // Compact for Firestore storage
+            img.src = capturedPhotoDataUrl;
+            img.classList.remove('hidden');
+            video.classList.add('hidden');
+            stopCamera();
+            showToast('Selfie captured!', 'success');
+        }
+
+        async function submitWorkerCheckIn() {
+            const w = session.user;
+            if (!capturedPhotoDataUrl) { showToast('Capture a live selfie before clocking in.', 'warning'); return; }
+            const now = new Date();
+            const checkIn = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+            const [sH, sM] = state.settings.shiftStart.split(':').map(Number);
+            const lateMins = (now.getHours() * 60 + now.getMinutes()) - (sH * 60 + sM + Number(state.settings.graceMinutes));
+            const isLate = lateMins > 0;
+            const hasGps = w.lastLat != null && w.lastLng != null;
+            const inside = hasGps ? getDistanceMeters(state.settings.hqLat, state.settings.hqLng, w.lastLat, w.lastLng) <= state.settings.geofenceRadius : null;
+
+            const att = {
+                id: 'att-' + Date.now(), workerId: w.id, workerName: w.name,
+                date: TODAY_STR(), checkIn, checkOut: '', status: isLate ? 'Late' : 'Present',
+                lateMinutes: Math.max(0, lateMins), lat: w.lastLat, lng: w.lastLng,
+                insideGeofence: inside, photo: capturedPhotoDataUrl, overtimeHours: 0
+            };
+            state.attendance.push(att);
+            await cloudSet('attendance', att.id, att);
+
+            if (isLate) {
+                const fn = {
+                    id: 'fine-auto-' + Date.now(), workerId: w.id, workerName: w.name,
+                    date: TODAY_STR(), amount: state.settings.lateFineAmount,
+                    reason: `Auto Late Arrival Fine (${checkIn})`, type: 'auto_late'
+                };
+                state.fines.push(fn);
+                await cloudSet('fines', fn.id, fn);
+                showToast(`Checked in LATE (${checkIn}). Fine: ${formatINR(state.settings.lateFineAmount)}`, 'warning');
+            } else {
+                showToast(`Checked in on time at ${checkIn}!`, 'success');
+            }
+            capturedPhotoDataUrl = null;
+            stopCamera();
+            renderApp();
+        }
+
+        async function submitWorkerCheckOut(attId) {
+            const rec = state.attendance.find(a => a.id === attId);
+            if (!rec) return;
+            const now = new Date();
+            rec.checkOut = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+            await cloudSet('attendance', rec.id, rec);
+            showToast(`Clocked out at ${rec.checkOut}!`, 'success');
+            renderApp();
+        }
+
+        function renderFieldWorkerGpsTab(w) {
+            const hasGps = w.lastLat != null && w.lastLng != null;
+            const dist = hasGps ? getDistanceMeters(state.settings.hqLat, state.settings.hqLng, w.lastLat, w.lastLng) : null;
+            const inside = hasGps ? dist <= state.settings.geofenceRadius : false;
+            return `
+            <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm mb-4 reveal">
+                <div class="flex flex-wrap items-center justify-between gap-3 mb-4">
+                    <div>
+                        <h2 class="text-xl font-bold text-slate-900">Field Worker Live GPS Portal</h2>
+                        <p class="text-xs text-slate-500">Streams real-time GPS coordinates to Admin via ${isCloudConnected ? 'Firebase Firestore' : 'Local Mode'}</p>
+                    </div>
+                    <span class="px-3 py-1 rounded-full text-xs font-bold ${!hasGps ? 'bg-slate-200 text-slate-600' : (inside ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700')}">
+                        ${!hasGps ? 'No GPS Shared Yet' : `${inside ? 'Inside HQ' : 'Outside HQ'} (${dist}m)`}
+                    </span>
+                </div>
+                <div id="field-leaflet-map" class="w-full h-72 rounded-xl bg-slate-100 mb-4"></div>
+                <div class="flex flex-wrap items-center gap-3">
+                    <button onclick="startGpsWatch()" class="px-5 py-2.5 rounded-xl ${gpsWatchId != null ? 'bg-emerald-700' : 'bg-emerald-600 hover:bg-emerald-700'} text-white text-sm font-semibold flex items-center gap-2 transition hover-lift">
+                        <i data-lucide="locate-fixed" class="w-4 h-4"></i> ${gpsWatchId != null ? 'Live Tracking Active...' : 'Start Live GPS Sharing'}
+                    </button>
+                    ${gpsWatchId != null ? `<button onclick="stopGpsWatch();renderApp();" class="px-4 py-2.5 rounded-xl bg-rose-100 text-rose-700 text-sm font-semibold">Stop Sharing</button>` : ''}
+                </div>
+            </div>`;
+        }
+
+        function initFieldWorkerMap() {
+            const el = document.getElementById('field-leaflet-map');
+            if (!el || !window.L) return;
+            const w = session.user;
+            if (mapInstance) { mapInstance.remove(); mapInstance = null; }
+            const centerLat = w.lastLat != null ? w.lastLat : state.settings.hqLat;
+            const centerLng = w.lastLng != null ? w.lastLng : state.settings.hqLng;
+            mapInstance = L.map(el).setView([centerLat, centerLng], 15);
+            addCartoTileLayer(mapInstance);
+            L.circle([state.settings.hqLat, state.settings.hqLng], {
+                color: '#4f46e5', fillColor: '#6366f1', fillOpacity: 0.15, radius: state.settings.geofenceRadius
+            }).addTo(mapInstance).bindPopup('Office HQ Geofence');
+            if (w.lastLat != null && w.lastLng != null) {
+                L.marker([w.lastLat, w.lastLng]).addTo(mapInstance).bindPopup(`<b>You (${w.id})</b>`).openPopup();
+            }
+        }
+
+        function startGpsWatch() {
+            if (!navigator.geolocation) { showToast('Geolocation not supported.', 'error'); return; }
+            if (gpsWatchId != null) return;
+            gpsWatchId = navigator.geolocation.watchPosition(
+                (pos) => {
+                    updateWorkerGps(session.user.id, pos.coords.latitude, pos.coords.longitude);
+                },
+                (err) => {
+                    showToast(err.code === 1 ? 'Location permission denied.' : 'GPS unavailable. Ensure HTTPS and location ON.', 'error');
+                    stopGpsWatch();
+                },
+                { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+            );
+            showToast('Live GPS sharing started!', 'success');
+            renderApp();
+        }
+
+        function stopGpsWatch() {
+            if (gpsWatchId != null) { navigator.geolocation.clearWatch(gpsWatchId); gpsWatchId = null; }
+        }
+
+        async function updateWorkerGps(workerId, lat, lng) {
+            const w = state.workers.find(x => x.id === workerId);
+            if (!w) return;
+            w.lastLat = lat; w.lastLng = lng;
+            w.distanceMeters = getDistanceMeters(state.settings.hqLat, state.settings.hqLng, lat, lng);
+            w.insideGeofence = w.distanceMeters <= state.settings.geofenceRadius;
+            w.lastSeen = new Date().toISOString();
+            await cloudSet('workers', workerId, w);
+            renderApp();
+        }
+
+        function renderWorkerSalaryTab(w) {
+            const calc = calculateWorkerSalary(w, CURRENT_MONTH_STR());
+            const myFines = state.fines.filter(f => f.workerId === w.id).slice(-10).reverse();
+            return `
+            <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+                <div class="bg-white rounded-2xl p-4 border hover-lift reveal"><div class="text-xs text-slate-500">Base Salary</div><div class="text-2xl font-bold mt-1">${formatINR(calc.baseSalary)}</div></div>
+                <div class="bg-white rounded-2xl p-4 border hover-lift reveal"><div class="text-xs text-slate-500">Overtime Pay</div><div class="text-2xl font-bold text-emerald-600 mt-1">${calc.overtimeEligible ? '+' + formatINR(calc.overtimePay) : 'N/A'}</div></div>
+                <div class="bg-white rounded-2xl p-4 border hover-lift reveal"><div class="text-xs text-slate-500">Fines & Leave</div><div class="text-2xl font-bold text-rose-600 mt-1">-${formatINR(calc.totalFines + calc.unpaidDeduction)}</div></div>
+                <div class="bg-indigo-600 text-white rounded-2xl p-4 hover-lift reveal"><div class="text-xs text-indigo-200">Net Payable</div><div class="text-2xl font-extrabold mt-1">${formatINR(calc.netSalary)}</div></div>
+            </div>
+            <div class="bg-white rounded-2xl p-5 border shadow-sm reveal">
+                <h3 class="font-bold text-slate-900 mb-3">My Fines History</h3>
+                <div class="space-y-2">
+                    ${myFines.length ? myFines.map(f => `<div class="flex items-center justify-between p-3 rounded-xl bg-rose-50 text-sm"><div><div class="font-semibold">${f.reason}</div><div class="text-xs text-slate-500">${f.date}</div></div><span class="font-bold text-rose-700">${formatINR(f.amount)}</span></div>`).join('') : '<p class="text-sm text-slate-500">No fines recorded.</p>'}
+                </div>
+            </div>`;
+        }
+
+        function renderWorkerNoticesTab() {
+            return `<div class="space-y-4">
+                ${state.notices.length ? state.notices.map(n => `<div class="bg-white rounded-2xl p-5 border shadow-sm hover-lift reveal"><div class="text-xs text-indigo-600 font-semibold mb-1">${n.department} • ${n.date}</div><h3 class="font-bold text-slate-900">${n.title}</h3><p class="text-sm text-slate-600 mt-1">${n.body}</p></div>`).join('') : `<div class="bg-white rounded-2xl p-8 border border-dashed text-center text-slate-500 text-sm">No notices published yet.</div>`}
+            </div>`;
+        }
+
+        // Expose functions to window for inline HTML handlers inside ES Module
+        Object.assign(window, {
+            openCloudConfigModal, submitFirebaseConfig, disconnectFirebase,
+            handlePrimaryAdminSetup, handleLoginSubmit, openPublicBoard, logout, setTab,
+            closeModal, focusWorkerOnMap, toggleWorkerOvertime, updateWorkerRate,
+            transferWorker, updateWorkerWeeklyOff, openAddDeptModal, submitNewDept,
+            deleteDepartment, openAddWorkerModal, submitNewWorker, deleteWorker,
+            openAddAdminModal, submitNewAdmin, deleteAdmin, openAddLeaveModal, submitLeave,
+            openAddFineModal, submitFine, openAddHolidayModal, submitHoliday, deleteHoliday,
+            openAddNoticeModal, submitNotice, deleteNotice, exportJsonBackup, exportAttendanceCSV,
+            importJsonBackup, saveAdminSettings, startCamera, captureSelfie,
+            submitWorkerCheckIn, submitWorkerCheckOut, startGpsWatch, stopGpsWatch, renderApp,
+            linkMasterPCFolder, reconnectMasterPCFolder, togglePcAutoSync, writeAllDataToMasterPC, clearFolderHandleFromIDB
+        });
+    </script>
+</body>
+</html>
