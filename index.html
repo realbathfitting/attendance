@@ -666,6 +666,11 @@
             renderApp();
         }
 
+        function openKioskView() {
+            saveSession({ role: 'kiosk', user: null });
+            renderApp();
+        }
+
         function logout() {
             if (gpsWatchId !== null) {
                 navigator.geolocation.clearWatch(gpsWatchId);
@@ -711,6 +716,9 @@
                         </div>
                     </div>
                     <div class="flex items-center gap-2">
+                        <button onclick="openKioskView()" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold flex items-center gap-1">
+                            <i data-lucide="scan-face" class="w-3.5 h-3.5"></i> Face Kiosk
+                        </button>
                         <button onclick="installMobileApp()" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-xs font-semibold flex items-center gap-1">
                             <i data-lucide="smartphone" class="w-3.5 h-3.5"></i> Install App
                         </button>
@@ -1716,12 +1724,202 @@
         }
 
         // ============================================================
+        // 8B. DEDICATED ADMIN DEVICE FACE KIOSK (CHECK IN / CHECK OUT)
+        // ============================================================
+        let kioskMode = null; // null | 'in' | 'out' | 'success'
+        let kioskMessage = null;
+        let kioskTimer = null;
+
+        function renderKioskView() {
+            const enrolledCount = state.workers.filter(w => Array.isArray(w.faceDescriptor) && w.faceDescriptor.length > 0).length;
+            return `
+            <div class="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-6 relative">
+                <div class="absolute top-4 left-4 right-4 flex items-center justify-between">
+                    <div class="flex items-center gap-2.5">
+                        <div class="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center"><i data-lucide="scan-face" class="w-5 h-5"></i></div>
+                        <div>
+                            <div class="font-bold text-sm">${state.settings.companyName} — Face Kiosk</div>
+                            <div class="text-xs text-slate-400">${enrolledCount} enrolled face(s) • ${pcDirHandle ? 'Master PC Synced' : (fbConnected ? 'Cloud Synced' : 'Local Mode')}</div>
+                        </div>
+                    </div>
+                    <button onclick="exitKioskMode()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold">Exit Kiosk</button>
+                </div>
+
+                <div class="max-w-lg w-full bg-slate-900 border border-slate-800 rounded-3xl p-8 text-center shadow-2xl">
+                    ${kioskMode === null ? `
+                        <h1 class="text-3xl font-extrabold mb-2">Welcome</h1>
+                        <p class="text-sm text-slate-400 mb-8">Tap Check In or Check Out to verify your face</p>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                            <button onclick="startKioskScan('in')" class="py-6 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xl shadow-lg transition hover-lift flex flex-col items-center gap-2">
+                                <i data-lucide="log-in" class="w-8 h-8"></i> Check In
+                            </button>
+                            <button onclick="startKioskScan('out')" class="py-6 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xl shadow-lg transition hover-lift flex flex-col items-center gap-2">
+                                <i data-lucide="log-out" class="w-8 h-8"></i> Check Out
+                            </button>
+                        </div>
+                        ${enrolledCount === 0 ? `<p class="text-xs text-amber-400 mt-6">No enrolled faces yet. Enroll worker faces in Admin → Workers & OT first.</p>` : ''}
+                    ` : kioskMode === 'success' ? `
+                        <div class="w-20 h-20 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center mx-auto mb-4">
+                            <i data-lucide="check-circle-2" class="w-12 h-12"></i>
+                        </div>
+                        <h2 class="text-2xl font-extrabold text-emerald-400 mb-2">${kioskMessage?.title || 'Thank You!'}</h2>
+                        <p class="text-base text-white font-semibold mb-1">${kioskMessage?.name || ''}</p>
+                        <p class="text-sm text-slate-400 mb-4">${kioskMessage?.detail || ''}</p>
+                        <p class="text-xs text-slate-500">Returning to Check In / Check Out in 4 seconds...</p>
+                    ` : `
+                        <h2 class="text-xl font-bold mb-1">${kioskMode === 'in' ? 'Face Check In' : 'Face Check Out'}</h2>
+                        <p id="kiosk-status" class="text-xs text-slate-400 mb-4">Look straight at the camera...</p>
+                        <video id="kiosk-video" autoplay playsinline class="w-full rounded-2xl bg-black aspect-video object-cover mb-4 border border-slate-700"></video>
+                        <div class="flex justify-center gap-3">
+                            <button onclick="cancelKioskScan()" class="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sm font-semibold">Cancel</button>
+                            <button onclick="verifyKioskFace()" class="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-bold">Scan & Verify Now</button>
+                        </div>
+                    `}
+                </div>
+            </div>`;
+        }
+
+        function exitKioskMode() {
+            if (kioskTimer) { clearTimeout(kioskTimer); kioskTimer = null; }
+            kioskMode = null;
+            stopCamera();
+            logout();
+        }
+
+        function cancelKioskScan() {
+            if (kioskTimer) { clearTimeout(kioskTimer); kioskTimer = null; }
+            kioskMode = null;
+            stopCamera();
+            renderApp();
+        }
+
+        async function startKioskScan(mode) {
+            kioskMode = mode;
+            renderApp();
+            try {
+                cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+                const v = document.getElementById('kiosk-video');
+                if (v) v.srcObject = cameraStream;
+                await loadFaceModels();
+            } catch (e) {
+                showToast('Camera error: ' + e.message, 'error');
+                cancelKioskScan();
+            }
+        }
+
+        async function verifyKioskFace() {
+            const v = document.getElementById('kiosk-video');
+            const st = document.getElementById('kiosk-status');
+            if (!v || !cameraStream) return;
+            if (st) st.textContent = 'Scanning & comparing face...';
+
+            const canvas = document.createElement('canvas');
+            canvas.width = 320; canvas.height = 240;
+            canvas.getContext('2d').drawImage(v, 0, 0, 320, 240);
+            const photoData = canvas.toDataURL('image/jpeg', 0.7);
+
+            const liveDesc = await extractFaceDescriptorFromDataUrl(photoData);
+            if (!liveDesc) {
+                if (st) st.innerHTML = '<span class="text-rose-400">No face detected. Please look clearly at the camera and retry.</span>';
+                return;
+            }
+
+            // Compare against all enrolled workers
+            let bestWorker = null;
+            let bestCmp = null;
+            for (const w of state.workers) {
+                if (Array.isArray(w.faceDescriptor) && w.faceDescriptor.length > 0) {
+                    const cmp = compareFaceDescriptors(w.faceDescriptor, liveDesc);
+                    if (cmp && (!bestCmp || cmp.distance < bestCmp.distance)) {
+                        bestCmp = cmp;
+                        bestWorker = w;
+                    }
+                }
+            }
+
+            if (!bestWorker || !bestCmp || !bestCmp.matched) {
+                if (st) st.innerHTML = '<span class="text-rose-400">Face not recognized. Please try again or contact Admin.</span>';
+                return;
+            }
+
+            const now = new Date();
+            const hhmm = now.toTimeString().slice(0, 5);
+            const recId = `att-${bestWorker.id}-${TODAY_STR()}`;
+            let rec = state.attendance.find(a => a.id === recId);
+
+            if (kioskMode === 'in') {
+                const isLate = hhmm > (state.settings.shiftStart || '09:30');
+                rec = {
+                    id: recId,
+                    workerId: bestWorker.id,
+                    workerName: bestWorker.name,
+                    date: TODAY_STR(),
+                    checkIn: hhmm,
+                    checkOut: rec?.checkOut || '',
+                    status: isLate ? 'Late' : 'Present',
+                    lateFine: isLate ? (state.settings.lateFineDefault || 0) : 0,
+                    photo: photoData,
+                    faceVerified: true,
+                    faceConfidence: bestCmp.confidence
+                };
+                const idx = state.attendance.findIndex(a => a.id === recId);
+                if (idx >= 0) state.attendance[idx] = rec; else state.attendance.push(rec);
+                await cloudSet('attendance', rec.id, rec);
+                if (isLate && state.settings.lateFineDefault > 0) {
+                    const fn = { id: 'fn-' + Date.now(), workerId: bestWorker.id, workerName: bestWorker.name, date: TODAY_STR(), amount: state.settings.lateFineDefault, reason: `Late arrival (${hhmm})` };
+                    state.fines.push(fn);
+                    await cloudSet('fines', fn.id, fn);
+                }
+            } else {
+                if (!rec) {
+                    rec = {
+                        id: recId,
+                        workerId: bestWorker.id,
+                        workerName: bestWorker.name,
+                        date: TODAY_STR(),
+                        checkIn: '',
+                        checkOut: hhmm,
+                        status: 'Present',
+                        lateFine: 0,
+                        photo: photoData,
+                        faceVerified: true,
+                        faceConfidence: bestCmp.confidence
+                    };
+                    state.attendance.push(rec);
+                } else {
+                    rec.checkOut = hhmm;
+                    rec.checkOutPhoto = photoData;
+                    rec.faceVerified = true;
+                    rec.faceConfidence = bestCmp.confidence;
+                }
+                await cloudSet('attendance', rec.id, rec);
+            }
+
+            stopCamera();
+            kioskMessage = {
+                title: `Thank you, ${bestWorker.name}!`,
+                name: `${kioskMode === 'in' ? 'Check In' : 'Check Out'} Successful`,
+                detail: `Time: ${hhmm} • Match: ${bestCmp.confidence}% • ID: ${bestWorker.id}`
+            };
+            kioskMode = 'success';
+            renderApp();
+
+            if (kioskTimer) clearTimeout(kioskTimer);
+            kioskTimer = setTimeout(() => {
+                kioskMode = null;
+                kioskMessage = null;
+                renderApp();
+            }, 4000);
+        }
+
+        // ============================================================
         // 9. MAIN RENDER & BOOTSTRAP
         // ============================================================
         function renderApp() {
             const root = document.getElementById('app');
             if (!root) return;
             if (!session.role) root.innerHTML = renderSetupOrLogin();
+            else if (session.role === 'kiosk') root.innerHTML = renderKioskView();
             else if (session.role === 'public') root.innerHTML = renderPublicBoard();
             else if (session.role === 'admin') root.innerHTML = renderAdminLayout();
             else root.innerHTML = renderWorkerLayout();
@@ -1734,7 +1932,8 @@
 
         // Expose functions to inline HTML event handlers
         Object.assign(window, {
-            handleFirstAdminSetup, handleLogin, setPublicView, logout, setTab,
+            handleFirstAdminSetup, handleLogin, setPublicView, openKioskView, logout, setTab,
+            exitKioskMode, cancelKioskScan, startKioskScan, verifyKioskFace,
             openModal, closeModal, openFirebaseModal, saveFirebaseConfig,
             openSettingsModal, saveSettings, openAddWorkerModal, submitNewWorker, deleteWorker,
             openEnrollFaceModal, startEnrollCamera, captureEnrollFace, saveEnrolledFace,
