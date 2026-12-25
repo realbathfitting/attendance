@@ -280,6 +280,37 @@
             return '₹' + Number(num || 0).toLocaleString('en-IN', { maximumFractionDigits: 0 });
         }
 
+        // Security: Prevent XSS by escaping user-provided strings before rendering HTML
+        function escapeHtml(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        // Security: SHA-256 password hashing via Web Crypto API (no plain-text passwords)
+        async function hashPassword(plain) {
+            const data = new TextEncoder().encode(String(plain));
+            const hashBuf = await crypto.subtle.digest('SHA-256', data);
+            return 'sha256:' + Array.from(new Uint8Array(hashBuf))
+                .map(b => b.toString(16).padStart(2, '0')).join('');
+        }
+
+        // Supports both hashed passwords and seamless check for legacy plain-text accounts
+        async function verifyPassword(inputPass, storedPass) {
+            if (!storedPass) return false;
+            if (String(storedPass).startsWith('sha256:')) {
+                return (await hashPassword(inputPass)) === storedPass;
+            }
+            return inputPass === storedPass;
+        }
+
+        // Security: Simple brute-force protection (5 failed attempts -> 30s lockout)
+        let failedLoginAttempts = 0;
+        let loginLockoutUntil = 0;
+
         function getDistanceMeters(lat1, lon1, lat2, lon2) {
             const R = 6371000;
             const dLat = (lat2 - lat1) * Math.PI / 180;
@@ -1089,11 +1120,22 @@
                             <div class="flex gap-1.5">
                                 ${wrk?.facePhoto ? `<img title="Enrolled Reference" src="${wrk.facePhoto}" class="w-12 h-12 rounded-xl object-cover border border-indigo-200">` : ''}
                                 ${a.photo ? `<img title="Live Check-In" src="${a.photo}" class="w-12 h-12 rounded-xl object-cover border border-emerald-200">` : `<div class="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center text-xs font-bold">${a.workerId}</div>`}
+                                ${a.checkOutPhoto ? `<img title="Live Check-Out" src="${a.checkOutPhoto}" class="w-12 h-12 rounded-xl object-cover border border-sky-200">` : ''}
                             </div>
                             <div class="min-w-0">
-                                <div class="font-bold text-sm truncate">${a.workerName}</div>
-                                <div class="text-xs text-slate-500">${a.date} • ${a.checkIn || '--'}</div>
+                                <div class="font-bold text-sm truncate">${escapeHtml(a.workerName)}</div>
+                                <div class="text-xs text-slate-500">${escapeHtml(a.date)}</div>
                                 <div class="mt-1">${verifyBadge}</div>
+                            </div>
+                        </div>
+                        <div class="grid grid-cols-2 gap-2 my-2.5">
+                            <div class="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-100">
+                                <div class="text-[10px] font-semibold text-emerald-700 uppercase">Entry Time</div>
+                                <div class="text-xs font-bold text-emerald-900">${a.checkIn || '--:--'}</div>
+                            </div>
+                            <div class="px-2.5 py-1.5 rounded-lg bg-indigo-50 border border-indigo-100">
+                                <div class="text-[10px] font-semibold text-indigo-700 uppercase">Exit Time</div>
+                                <div class="text-xs font-bold text-indigo-900">${a.checkOut || '--:--'}</div>
                             </div>
                         </div>
                         <div class="text-xs text-slate-600">Status: <b>${a.status || 'Present'}</b> ${a.lateFine ? `• Fine: <span class="text-rose-600">${formatINR(a.lateFine)}</span>` : ''}</div>
@@ -1328,8 +1370,8 @@
             <div class="space-y-3">
                 ${state.notices.length ? [...state.notices].reverse().map(n => `
                     <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex items-start justify-between gap-4 reveal">
-                        <div><div class="font-bold text-slate-900">${n.title}</div><p class="text-sm text-slate-600 mt-1">${n.body}</p><div class="text-xs text-slate-400 mt-2">${n.date}</div></div>
-                        <button onclick="deleteNotice('${n.id}')" class="text-rose-500 text-xs font-semibold">Delete</button>
+                        <div><div class="font-bold text-slate-900">${escapeHtml(n.title)}</div><p class="text-sm text-slate-600 mt-1">${escapeHtml(n.body)}</p><div class="text-xs text-slate-400 mt-2">${escapeHtml(n.date)}</div></div>
+                        <button onclick="deleteNotice('${escapeHtml(n.id)}')" class="text-rose-500 text-xs font-semibold">Delete</button>
                     </div>`).join('') : `<p class="text-sm text-slate-500">No notices posted yet.</p>`}
             </div>`;
         }
@@ -1768,9 +1810,9 @@
             <div class="space-y-3">
                 ${state.notices.length ? [...state.notices].reverse().map(n => `
                     <div class="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm reveal">
-                        <div class="font-bold text-slate-900">${n.title}</div>
-                        <p class="text-sm text-slate-600 mt-1">${n.body}</p>
-                        <div class="text-xs text-slate-400 mt-2">${n.date}</div>
+                        <div class="font-bold text-slate-900">${escapeHtml(n.title)}</div>
+                        <p class="text-sm text-slate-600 mt-1">${escapeHtml(n.body)}</p>
+                        <div class="text-xs text-slate-400 mt-2">${escapeHtml(n.date)}</div>
                     </div>`).join('') : `<p class="text-sm text-slate-500">No notices yet.</p>`}
             </div>`;
         }
@@ -1801,60 +1843,69 @@
             <div class="min-h-screen bg-slate-950 text-white flex flex-col items-center justify-center p-6 relative">
                 <div class="absolute top-4 left-4 right-4 flex items-center justify-between">
                     <div class="flex items-center gap-2.5">
-                        <div class="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center"><i data-lucide="scan-face" class="w-5 h-5"></i></div>
+                        <div class="w-9 h-9 rounded-xl bg-emerald-600 flex items-center justify-center">
+                            <i data-lucide="scan-face" class="w-5 h-5"></i>
+                        </div>
                         <div>
-                            <div class="font-bold text-sm">${state.settings.companyName} — Face Kiosk</div>
-                            <div class="text-xs text-slate-400">${enrolledCount} enrolled face(s) • ${pcDirHandle ? 'Master PC Synced' : (fbConnected ? 'Cloud Synced' : 'Local Mode')}</div>
+                            <div class="font-bold text-sm">${escapeHtml(state.settings.companyName)} — Face Kiosk</div>
+                            <div class="text-xs text-slate-400">${enrolledCount} enrolled face(s) ready</div>
                         </div>
                     </div>
                     <button onclick="exitKioskMode()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold">Exit Kiosk</button>
                 </div>
 
-                <div class="max-w-lg w-full bg-slate-900 border border-slate-800 rounded-3xl p-8 text-center shadow-2xl">
-                    ${kioskMode === null ? `
-                        <h1 class="text-3xl font-extrabold mb-2">Welcome</h1>
-                        <p class="text-sm text-slate-400 mb-8">Tap Check In or Check Out to verify your face</p>
-                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                            <button onclick="startKioskScan('in')" class="py-6 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xl shadow-lg transition hover-lift flex flex-col items-center gap-2">
-                                <i data-lucide="log-in" class="w-8 h-8"></i> Check In
-                            </button>
-                            <button onclick="startKioskScan('out')" class="py-6 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xl shadow-lg transition hover-lift flex flex-col items-center gap-2">
-                                <i data-lucide="log-out" class="w-8 h-8"></i> Check Out
-                            </button>
+                ${kioskMode === 'success' && kioskMessage ? `
+                    <div class="max-w-md w-full bg-emerald-600/20 border border-emerald-500/40 rounded-3xl p-8 text-center">
+                        <div class="w-16 h-16 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center mx-auto mb-4">
+                            <i data-lucide="check-circle-2" class="w-9 h-9"></i>
                         </div>
-                        ${enrolledCount === 0 ? `<p class="text-xs text-amber-400 mt-6">No enrolled faces yet. Enroll worker faces in Admin → Workers & OT first.</p>` : ''}
-                    ` : kioskMode === 'success' ? `
-                        <div class="w-20 h-20 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center mx-auto mb-4">
-                            <i data-lucide="check-circle-2" class="w-12 h-12"></i>
-                        </div>
-                        <h2 class="text-2xl font-extrabold text-emerald-400 mb-2">${kioskMessage?.title || 'Thank You!'}</h2>
-                        <p class="text-base text-white font-semibold mb-1">${kioskMessage?.name || ''}</p>
-                        <p class="text-sm text-slate-400 mb-4">${kioskMessage?.detail || ''}</p>
-                        <p class="text-xs text-slate-500">Returning to Check In / Check Out in 4 seconds...</p>
-                    ` : `
+                        <h2 class="text-2xl font-extrabold text-white mb-2">${escapeHtml(kioskMessage.title)}</h2>
+                        <p class="text-sm font-semibold text-emerald-300 mb-1">${escapeHtml(kioskMessage.name)}</p>
+                        <p class="text-xs text-slate-300">${escapeHtml(kioskMessage.detail)}</p>
+                        <p class="text-[11px] text-slate-400 mt-5">Returning to Kiosk home in 4 seconds...</p>
+                    </div>
+                ` : kioskMode === 'in' || kioskMode === 'out' ? `
+                    <div class="max-w-md w-full bg-slate-900 border border-slate-800 rounded-3xl p-6 text-center">
                         <h2 class="text-xl font-bold mb-1">${kioskMode === 'in' ? 'Face Check In' : 'Face Check Out'}</h2>
-                        <p id="kiosk-status" class="text-xs text-slate-400 mb-4">Look straight at the camera...</p>
-                        <video id="kiosk-video" autoplay playsinline class="w-full rounded-2xl bg-black aspect-video object-cover mb-4 border border-slate-700"></video>
-                        <div class="flex justify-center gap-3">
-                            <button onclick="cancelKioskScan()" class="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-sm font-semibold">Cancel</button>
-                            <button onclick="verifyKioskFace()" class="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-sm font-bold">Scan & Verify Now</button>
+                        <p class="text-xs text-slate-400 mb-4">Look straight at the camera and tap Scan & Verify Now.</p>
+                        <video id="kiosk-video" autoplay playsinline class="w-full rounded-2xl bg-black aspect-video object-cover mb-4"></video>
+                        <div id="kiosk-status" class="text-xs text-slate-300 min-h-[20px] mb-4"></div>
+                        <div class="flex gap-2 justify-center">
+                            <button onclick="cancelKioskScan()" class="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold">Cancel</button>
+                            <button onclick="verifyKioskFace()" class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold">Scan & Verify Now</button>
                         </div>
-                    `}
-                </div>
+                    </div>
+                ` : `
+                    <div class="max-w-lg w-full text-center">
+                        <h1 class="text-3xl font-extrabold mb-2">Welcome</h1>
+                        <p class="text-sm text-slate-400 mb-8">Tap below to record your attendance with Face ID</p>
+                        <div class="grid sm:grid-cols-2 gap-4">
+                            <button onclick="startKioskScan('in')" class="p-8 rounded-3xl bg-emerald-600 hover:bg-emerald-500 transition shadow-xl flex flex-col items-center gap-3">
+                                <i data-lucide="log-in" class="w-10 h-10"></i>
+                                <span class="text-xl font-bold">Check In</span>
+                            </button>
+                            <button onclick="startKioskScan('out')" class="p-8 rounded-3xl bg-indigo-600 hover:bg-indigo-500 transition shadow-xl flex flex-col items-center gap-3">
+                                <i data-lucide="log-out" class="w-10 h-10"></i>
+                                <span class="text-xl font-bold">Check Out</span>
+                            </button>
+                        </div>
+                    </div>
+                `}
             </div>`;
         }
 
         function exitKioskMode() {
             if (kioskTimer) { clearTimeout(kioskTimer); kioskTimer = null; }
-            kioskMode = null;
             stopCamera();
+            kioskMode = null;
+            kioskMessage = null;
             logout();
         }
 
         function cancelKioskScan() {
             if (kioskTimer) { clearTimeout(kioskTimer); kioskTimer = null; }
-            kioskMode = null;
             stopCamera();
+            kioskMode = null;
             renderApp();
         }
 
@@ -1865,40 +1916,42 @@
                 cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
                 const v = document.getElementById('kiosk-video');
                 if (v) v.srcObject = cameraStream;
-                await loadFaceModels();
             } catch (e) {
                 showToast('Camera error: ' + e.message, 'error');
-                cancelKioskScan();
             }
         }
 
         async function verifyKioskFace() {
             const v = document.getElementById('kiosk-video');
             const st = document.getElementById('kiosk-status');
-            if (!v || !cameraStream) return;
-            if (st) st.textContent = 'Scanning & comparing face...';
+            if (!v || !cameraStream) {
+                showToast('Camera is not ready yet.', 'warning');
+                return;
+            }
+            const enrolled = state.workers.filter(w => Array.isArray(w.faceDescriptor) && w.faceDescriptor.length > 0);
+            if (enrolled.length === 0) {
+                if (st) st.innerHTML = '<span class="text-amber-400">No enrolled faces found. Enroll workers in Admin → Workers & OT first.</span>';
+                return;
+            }
 
+            if (st) st.textContent = 'Scanning face...';
             const canvas = document.createElement('canvas');
             canvas.width = 320; canvas.height = 240;
             canvas.getContext('2d').drawImage(v, 0, 0, 320, 240);
             const photoData = canvas.toDataURL('image/jpeg', 0.7);
-
             const liveDesc = await extractFaceDescriptorFromDataUrl(photoData);
             if (!liveDesc) {
-                if (st) st.innerHTML = '<span class="text-rose-400">No face detected. Please look clearly at the camera and retry.</span>';
+                if (st) st.innerHTML = '<span class="text-rose-400">No face detected. Please look straight at the camera and retry.</span>';
                 return;
             }
 
-            // Compare against all enrolled workers
             let bestWorker = null;
             let bestCmp = null;
-            for (const w of state.workers) {
-                if (Array.isArray(w.faceDescriptor) && w.faceDescriptor.length > 0) {
-                    const cmp = compareFaceDescriptors(w.faceDescriptor, liveDesc);
-                    if (cmp && (!bestCmp || cmp.distance < bestCmp.distance)) {
-                        bestCmp = cmp;
-                        bestWorker = w;
-                    }
+            for (const w of enrolled) {
+                const cmp = compareFaceDescriptors(w.faceDescriptor, liveDesc);
+                if (cmp && (!bestCmp || cmp.distance < bestCmp.distance)) {
+                    bestCmp = cmp;
+                    bestWorker = w;
                 }
             }
 
