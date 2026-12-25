@@ -864,7 +864,16 @@
 
         function initAdminMap() {
             const el = document.getElementById('admin-leaflet-map');
-            if (!el || adminMap) return;
+            if (!el) return;
+            // If DOM was replaced by renderApp(), reset the stale Leaflet instance
+            if (adminMap && adminMap.getContainer() !== el) {
+                try { adminMap.remove(); } catch {}
+                adminMap = null;
+            }
+            if (adminMap) {
+                adminMap.invalidateSize();
+                return;
+            }
             adminMap = L.map('admin-leaflet-map').setView([state.settings.officeLat, state.settings.officeLng], 15);
             addStreetTileLayer(adminMap);
             L.circle([state.settings.officeLat, state.settings.officeLng], {
@@ -876,6 +885,7 @@
                     L.marker([w.lastLat, w.lastLng]).addTo(adminMap).bindPopup(`<b>${w.name}</b> (${w.id})`);
                 }
             });
+            setTimeout(() => { if (adminMap) adminMap.invalidateSize(); }, 150);
         }
 
         function renderAdminWorkers() {
@@ -1087,6 +1097,13 @@
                             </div>
                         </div>
                         <div class="text-xs text-slate-600">Status: <b>${a.status || 'Present'}</b> ${a.lateFine ? `• Fine: <span class="text-rose-600">${formatINR(a.lateFine)}</span>` : ''}</div>
+                        ${a.lat && a.lng ? `
+                            <div class="mt-2 pt-2 border-t border-slate-100 flex items-center justify-between text-[11px]">
+                                <span class="text-slate-500 truncate">GPS: ${Number(a.lat).toFixed(4)}, ${Number(a.lng).toFixed(4)}</span>
+                                <span class="px-2 py-0.5 rounded-full font-semibold ${a.insideGeofence ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}">
+                                    ${a.insideGeofence ? 'Inside HQ' : 'Outside HQ'} (${a.distanceFromHQ ?? '?'}m)
+                                </span>
+                            </div>` : ''}
                     </div>`;
                 }).join('') : `<p class="text-sm text-slate-500">No attendance records yet.</p>`}
             </div>`;
@@ -1561,6 +1578,35 @@
                     showToast(`Face mismatch (${cmp.confidence}%). Marked for Admin review.`, 'warning');
                 }
             }
+
+            // Capture current GPS location for personal self check-in
+            let lat = null, lng = null, distanceFromHQ = null, insideGeofence = null;
+            if (navigator.geolocation) {
+                showToast('Capturing GPS location...', 'info');
+                const pos = await new Promise((resolve) => {
+                    navigator.geolocation.getCurrentPosition(
+                        (p) => resolve(p),
+                        () => resolve(null),
+                        { enableHighAccuracy: true, timeout: 8000 }
+                    );
+                });
+                if (pos) {
+                    lat = pos.coords.latitude;
+                    lng = pos.coords.longitude;
+                    distanceFromHQ = getDistanceMeters(state.settings.officeLat, state.settings.officeLng, lat, lng);
+                    insideGeofence = distanceFromHQ <= state.settings.geofenceRadius;
+                    // Update worker's latest GPS coordinates too
+                    w.lastLat = lat;
+                    w.lastLng = lng;
+                    w.lastGpsAt = new Date().toISOString();
+                    const wIdx = state.workers.findIndex(x => x.id === w.id);
+                    if (wIdx >= 0) state.workers[wIdx] = { ...state.workers[wIdx], ...w };
+                    await cloudSet('workers', w.id, w);
+                } else {
+                    showToast('GPS unavailable or permission denied. Marking without location.', 'warning');
+                }
+            }
+
             const now = new Date();
             const hhmm = now.toTimeString().slice(0, 5);
             const isLate = hhmm > (state.settings.shiftStart || '09:30');
@@ -1571,7 +1617,11 @@
                 lateFine: isLate ? (state.settings.lateFineDefault || 0) : 0,
                 photo: capturedPhotoData,
                 faceVerified,
-                faceConfidence
+                faceConfidence,
+                lat,
+                lng,
+                distanceFromHQ,
+                insideGeofence
             };
             state.attendance.push(rec);
             await cloudSet('attendance', rec.id, rec);
@@ -1582,7 +1632,11 @@
             }
             capturedPhotoData = null;
             stopCamera();
-            showToast(faceVerified ? `Face verified (${faceConfidence}%) & Attendance marked!` : 'Attendance marked!', 'success');
+            showToast(
+                (faceVerified ? `Face verified (${faceConfidence}%) & ` : '') +
+                (lat !== null ? `Attendance marked (${insideGeofence ? 'Inside HQ' : `Outside HQ: ${distanceFromHQ}m`})!` : 'Attendance marked!'),
+                'success'
+            );
             renderApp();
         }
 
@@ -1600,16 +1654,27 @@
 
         function initWorkerMap() {
             const el = document.getElementById('worker-leaflet-map');
-            if (!el || workerMap) return;
+            if (!el) return;
+            // If DOM was replaced by renderApp(), reset the stale Leaflet instance
+            if (workerMap && workerMap.getContainer() !== el) {
+                try { workerMap.remove(); } catch {}
+                workerMap = null;
+            }
             const w = session.user;
             const lat = w.lastLat || state.settings.officeLat;
             const lng = w.lastLng || state.settings.officeLng;
+            if (workerMap) {
+                workerMap.setView([lat, lng], workerMap.getZoom());
+                workerMap.invalidateSize();
+                return;
+            }
             workerMap = L.map('worker-leaflet-map').setView([lat, lng], 15);
             addStreetTileLayer(workerMap);
             L.circle([state.settings.officeLat, state.settings.officeLng], {
                 radius: state.settings.geofenceRadius, color: '#4f46e5', fillColor: '#6366f1', fillOpacity: 0.15
             }).addTo(workerMap);
             L.marker([lat, lng]).addTo(workerMap).bindPopup(`You (${w.id})`).openPopup();
+            setTimeout(() => { if (workerMap) workerMap.invalidateSize(); }, 150);
         }
 
         function startGpsSharing() {
