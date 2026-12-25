@@ -14,6 +14,7 @@
     <script src="https://unpkg.com/lucide@latest"></script>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 
     <style>
@@ -159,16 +160,86 @@
         let scrollObserver = null;
         let pcDirHandle = null;
         let pcAutoSync = localStorage.getItem('micro_pc_autosync') === 'true';
+        let faceModelsLoaded = false;
+        let faceModelsLoading = false;
+        let enrollPhotoData = null;
+        let enrollDescriptor = null;
+
+        async function loadFaceModels() {
+            if (faceModelsLoaded) return true;
+            if (faceModelsLoading) return false;
+            if (!window.faceapi) {
+                showToast('Face AI library still loading. Please wait a second and retry.', 'warning');
+                return false;
+            }
+            faceModelsLoading = true;
+            showToast('Loading Face AI models (one-time)...', 'info');
+            try {
+                const MODEL_URL = 'https://cdn.jsdelivr.net/gh/justadudewhohacks/face-api.js@0.22.2/weights';
+                await Promise.all([
+                    faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+                    faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+                    faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+                ]);
+                faceModelsLoaded = true;
+                faceModelsLoading = false;
+                showToast('Face AI ready!', 'success');
+                return true;
+            } catch (e) {
+                faceModelsLoading = false;
+                showToast('Could not load Face AI models: ' + e.message, 'error');
+                return false;
+            }
+        }
+
+        async function extractFaceDescriptorFromDataUrl(dataUrl) {
+            const ok = await loadFaceModels();
+            if (!ok) return null;
+            return new Promise((resolve) => {
+                const img = new Image();
+                img.onload = async () => {
+                    try {
+                        const det = await faceapi
+                            .detectSingleFace(img, new faceapi.TinyFaceDetectorOptions())
+                            .withFaceLandmarks()
+                            .withFaceDescriptor();
+                        resolve(det ? Array.from(det.descriptor) : null);
+                    } catch {
+                        resolve(null);
+                    }
+                };
+                img.onerror = () => resolve(null);
+                img.src = dataUrl;
+            });
+        }
+
+        function compareFaceDescriptors(descA, descB) {
+            if (!Array.isArray(descA) || !Array.isArray(descB) || descA.length !== descB.length) return null;
+            let sum = 0;
+            for (let i = 0; i < descA.length; i++) {
+                const d = descA[i] - descB[i];
+                sum += d * d;
+            }
+            const distance = Math.sqrt(sum);
+            const confidence = Math.max(0, Math.min(100, Math.round((1 - distance / 1.0) * 100)));
+            return { distance, matched: distance < 0.52, confidence };
+        }
 
         function loadLocalState() {
             try {
                 const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
-                if (!raw) return defaultState();
-                const parsed = JSON.parse(raw);
-                return { ...defaultState(), ...parsed, settings: { ...defaultState().settings, ...(parsed.settings || {}) } };
-            } catch {
-                return defaultState();
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    return {
+                        ...defaultState(),
+                        ...parsed,
+                        settings: { ...defaultState().settings, ...(parsed.settings || {}) }
+                    };
+                }
+            } catch (e) {
+                console.warn('Could not load local state:', e);
             }
+            return defaultState();
         }
 
         function saveLocalState() {
@@ -814,6 +885,7 @@
                         <tr>
                             <th class="p-3.5">Worker</th>
                             <th class="p-3.5">Role / Dept</th>
+                            <th class="p-3.5">Face ID</th>
                             <th class="p-3.5">Salary</th>
                             <th class="p-3.5">OT Eligible / Rate</th>
                             <th class="p-3.5">Holiday</th>
@@ -825,14 +897,20 @@
                             <tr class="border-t border-slate-100">
                                 <td class="p-3.5"><b>${w.name}</b><div class="text-xs text-slate-500">${w.id}</div></td>
                                 <td class="p-3.5">${w.role === 'field' ? 'Field' : 'Office'} • ${w.department || 'General'}</td>
+                                <td class="p-3.5">
+                                    ${w.faceDescriptor
+                                        ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-xs font-semibold">Enrolled</span>`
+                                        : `<button onclick="openEnrollFaceModal('${w.id}')" class="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-xs font-semibold hover:bg-amber-200">+ Enroll Face</button>`}
+                                </td>
                                 <td class="p-3.5 font-semibold">${formatINR(w.salary)}</td>
                                 <td class="p-3.5">${w.otEligible ? `<span class="text-emerald-700 font-semibold">Yes (${formatINR(w.otRate || 0)}/hr)</span>` : `<span class="text-slate-400">No</span>`}</td>
                                 <td class="p-3.5">${w.weeklyHoliday || state.settings.weeklyHoliday}</td>
-                                <td class="p-3.5 text-right">
+                                <td class="p-3.5 text-right space-x-2">
+                                    ${w.faceDescriptor ? `<button onclick="openEnrollFaceModal('${w.id}')" class="text-indigo-600 text-xs font-semibold">Update Face</button>` : ''}
                                     <button onclick="deleteWorker('${w.id}')" class="text-rose-600 text-xs font-semibold">Remove</button>
                                 </td>
                             </tr>
-                        `).join('') : `<tr><td colspan="6" class="p-6 text-center text-slate-500">No workers added yet.</td></tr>`}
+                        `).join('') : `<tr><td colspan="7" class="p-6 text-center text-slate-500">No workers added yet.</td></tr>`}
                     </tbody>
                 </table>
             </div>`;
@@ -905,23 +983,104 @@
             showToast('Worker removed.', 'info'); renderApp();
         }
 
+        function openEnrollFaceModal(workerId) {
+            const w = state.workers.find(x => x.id === workerId);
+            if (!w) return;
+            enrollPhotoData = null;
+            enrollDescriptor = null;
+            openModal(`
+                <div class="p-6">
+                    <h3 class="text-lg font-bold text-slate-900 mb-1">Enroll Face ID — ${w.name}</h3>
+                    <p class="text-xs text-slate-500 mb-4">Capture a clear front-facing photo. The 128-point face fingerprint saves to Firebase & auto-syncs to Master PC.</p>
+                    <video id="enroll-video" autoplay playsinline class="w-full rounded-xl bg-slate-900 aspect-video object-cover hidden mb-3"></video>
+                    <img id="enroll-preview" class="w-full max-w-xs mx-auto rounded-xl border hidden mb-3">
+                    <div id="enroll-status" class="text-xs text-slate-600 mb-3"></div>
+                    <div class="flex flex-wrap gap-2 justify-between">
+                        <div class="flex gap-2">
+                            <button type="button" onclick="startEnrollCamera()" class="px-3 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold">Start Camera</button>
+                            <button type="button" onclick="captureEnrollFace()" class="px-3 py-2 rounded-xl bg-indigo-600 text-white text-xs font-semibold">Capture & Scan</button>
+                        </div>
+                        <button type="button" onclick="saveEnrolledFace('${w.id}')" class="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold">Save Face ID</button>
+                    </div>
+                </div>`);
+        }
+
+        async function startEnrollCamera() {
+            try {
+                cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+                const v = document.getElementById('enroll-video');
+                if (v) { v.srcObject = cameraStream; v.classList.remove('hidden'); }
+            } catch (e) {
+                showToast('Camera error: ' + e.message, 'error');
+            }
+        }
+
+        async function captureEnrollFace() {
+            const v = document.getElementById('enroll-video');
+            const st = document.getElementById('enroll-status');
+            if (!v || !cameraStream) { showToast('Start camera first!', 'warning'); return; }
+            const canvas = document.createElement('canvas');
+            canvas.width = 320; canvas.height = 240;
+            canvas.getContext('2d').drawImage(v, 0, 0, 320, 240);
+            enrollPhotoData = canvas.toDataURL('image/jpeg', 0.72);
+            const img = document.getElementById('enroll-preview');
+            if (img) { img.src = enrollPhotoData; img.classList.remove('hidden'); }
+            if (st) st.textContent = 'Analyzing face features...';
+            const desc = await extractFaceDescriptorFromDataUrl(enrollPhotoData);
+            if (!desc) {
+                enrollDescriptor = null;
+                if (st) st.innerHTML = '<span class="text-rose-600 font-semibold">No face detected. Please look straight at the camera and retry.</span>';
+                return;
+            }
+            enrollDescriptor = desc;
+            if (st) st.innerHTML = '<span class="text-emerald-700 font-semibold">✓ Face detected & ready to save!</span>';
+        }
+
+        async function saveEnrolledFace(workerId) {
+            if (!enrollPhotoData || !enrollDescriptor) {
+                showToast('Capture and scan a clear face first.', 'warning');
+                return;
+            }
+            const idx = state.workers.findIndex(x => x.id === workerId);
+            if (idx < 0) return;
+            state.workers[idx].facePhoto = enrollPhotoData;
+            state.workers[idx].faceDescriptor = enrollDescriptor;
+            state.workers[idx].faceEnrolledAt = new Date().toISOString();
+            await cloudSet('workers', workerId, state.workers[idx]);
+            closeModal();
+            showToast('Face ID enrolled & synced!', 'success');
+            renderApp();
+        }
+
         function renderAdminAttendance() {
             const list = [...state.attendance].reverse();
             return `
-            <h1 class="text-2xl font-bold text-slate-900 mb-1">Attendance Logs (Last 3 Months)</h1>
-            <p class="text-sm text-slate-500 mb-6">Face-capture check-ins & GPS verification</p>
+            <h1 class="text-2xl font-bold text-slate-900 mb-1">Attendance Logs & Face Verification (Last 3 Months)</h1>
+            <p class="text-sm text-slate-500 mb-6">Side-by-side comparison of enrolled reference face vs. live check-in selfie</p>
             <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                ${list.length ? list.map(a => `
+                ${list.length ? list.map(a => {
+                    const wrk = state.workers.find(w => w.id === a.workerId);
+                    const verifyBadge = a.faceVerified === true
+                        ? `<span class="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 text-[11px] font-semibold">Verified (${a.faceConfidence || 0}%)</span>`
+                        : a.faceVerified === false
+                        ? `<span class="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[11px] font-semibold">Mismatch (${a.faceConfidence || 0}%)</span>`
+                        : `<span class="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[11px] font-semibold">Not Enrolled</span>`;
+                    return `
                     <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm reveal">
-                        <div class="flex items-center gap-3 mb-2">
-                            ${a.photo ? `<img src="${a.photo}" class="w-12 h-12 rounded-xl object-cover border">` : `<div class="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center text-xs font-bold">${a.workerId}</div>`}
-                            <div>
-                                <div class="font-bold text-sm">${a.workerName}</div>
+                        <div class="flex items-center gap-2 mb-3">
+                            <div class="flex gap-1.5">
+                                ${wrk?.facePhoto ? `<img title="Enrolled Reference" src="${wrk.facePhoto}" class="w-12 h-12 rounded-xl object-cover border border-indigo-200">` : ''}
+                                ${a.photo ? `<img title="Live Check-In" src="${a.photo}" class="w-12 h-12 rounded-xl object-cover border border-emerald-200">` : `<div class="w-12 h-12 rounded-xl bg-slate-100 flex items-center justify-center text-xs font-bold">${a.workerId}</div>`}
+                            </div>
+                            <div class="min-w-0">
+                                <div class="font-bold text-sm truncate">${a.workerName}</div>
                                 <div class="text-xs text-slate-500">${a.date} • ${a.checkIn || '--'}</div>
+                                <div class="mt-1">${verifyBadge}</div>
                             </div>
                         </div>
                         <div class="text-xs text-slate-600">Status: <b>${a.status || 'Present'}</b> ${a.lateFine ? `• Fine: <span class="text-rose-600">${formatINR(a.lateFine)}</span>` : ''}</div>
-                    </div>`).join('') : `<p class="text-sm text-slate-500">No attendance records yet.</p>`}
+                    </div>`;
+                }).join('') : `<p class="text-sm text-slate-500">No attendance records yet.</p>`}
             </div>`;
         }
 
@@ -1378,6 +1537,22 @@
         async function submitAttendance() {
             if (!capturedPhotoData) { showToast('Please capture your face selfie first.', 'warning'); return; }
             const w = session.user;
+            let faceVerified = null;
+            let faceConfidence = null;
+            if (Array.isArray(w.faceDescriptor) && w.faceDescriptor.length > 0) {
+                showToast('Verifying your face...', 'info');
+                const liveDesc = await extractFaceDescriptorFromDataUrl(capturedPhotoData);
+                if (!liveDesc) {
+                    showToast('No face detected in selfie. Please retake clearly.', 'error');
+                    return;
+                }
+                const cmp = compareFaceDescriptors(w.faceDescriptor, liveDesc);
+                faceVerified = cmp.matched;
+                faceConfidence = cmp.confidence;
+                if (!cmp.matched) {
+                    showToast(`Face mismatch (${cmp.confidence}%). Marked for Admin review.`, 'warning');
+                }
+            }
             const now = new Date();
             const hhmm = now.toTimeString().slice(0, 5);
             const isLate = hhmm > (state.settings.shiftStart || '09:30');
@@ -1386,7 +1561,9 @@
                 workerId: w.id, workerName: w.name, date: TODAY_STR(),
                 checkIn: hhmm, status: isLate ? 'Late' : 'Present',
                 lateFine: isLate ? (state.settings.lateFineDefault || 0) : 0,
-                photo: capturedPhotoData
+                photo: capturedPhotoData,
+                faceVerified,
+                faceConfidence
             };
             state.attendance.push(rec);
             await cloudSet('attendance', rec.id, rec);
@@ -1397,7 +1574,7 @@
             }
             capturedPhotoData = null;
             stopCamera();
-            showToast('Attendance marked!', 'success');
+            showToast(faceVerified ? `Face verified (${faceConfidence}%) & Attendance marked!` : 'Attendance marked!', 'success');
             renderApp();
         }
 
@@ -1560,6 +1737,7 @@
             handleFirstAdminSetup, handleLogin, setPublicView, logout, setTab,
             openModal, closeModal, openFirebaseModal, saveFirebaseConfig,
             openSettingsModal, saveSettings, openAddWorkerModal, submitNewWorker, deleteWorker,
+            openEnrollFaceModal, startEnrollCamera, captureEnrollFace, saveEnrolledFace,
             openAddDeptModal, submitDept, deleteDept, openAddLeaveModal, submitLeave,
             openAddFineModal, submitFine, openAddNoticeModal, submitNotice, deleteNotice,
             openAddAdminModal, submitNewAdmin, deleteAdmin, updateLeaveStatus, submitWorkerLeaveRequest,
