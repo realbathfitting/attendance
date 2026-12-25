@@ -77,12 +77,12 @@
            You can also configure this live inside the app via "Cloud Sync" modal.
         ========================================================================= */
         const DEFAULT_FIREBASE_CONFIG = {
-            // apiKey: "AIzaSy...",
-            // authDomain: "your-project.firebaseapp.com",
-            // projectId: "office-attendence-833fc",
-            // storageBucket: "your-project.appspot.com",
-            // messagingSenderId: "123456789",
-            // appId: "1:123456789:web:abcdef"
+            apiKey: "AIzaSyC8-sKCEGKJqcACCqBCxWCyn9jP7wWrnxs",
+            authDomain: "attendance-1179b.firebaseapp.com",
+            projectId: "attendance-1179b",
+            storageBucket: "attendance-1179b.firebasestorage.app",
+            messagingSenderId: "792887482047",
+            appId: "1:792887482047:web:8b39c990d089e0ded6980a"
         };
 
         const STORAGE_KEY = 'micro_attendance_prod_v2';
@@ -542,18 +542,34 @@
         }
 
         function renderCloudBadge() {
+            const isMasterAdmin = session.role === 'admin' && session.user && session.user.primary === true;
+            if (!isMasterAdmin) {
+                return `
+                <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border ${
+                    isCloudConnected
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                }" title="Only Master Admin can edit Firebase configuration">
+                    <span class="w-2 h-2 rounded-full ${isCloudConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}"></span>
+                    ${isCloudConnected ? 'Firebase Live Sync' : 'Local Mode'}
+                </div>`;
+            }
             return `
             <button onclick="openCloudConfigModal()" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-semibold border transition cursor-pointer ${
                 isCloudConnected
                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
                     : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
-            }" title="Configure Firebase Cloud Sync">
+            }" title="Configure Firebase Cloud Sync (Master Admin Only)">
                 <span class="w-2 h-2 rounded-full ${isCloudConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}"></span>
                 ${isCloudConnected ? 'Firebase Live Sync' : 'Local Mode — Connect Firebase'}
             </button>`;
         }
 
         function openCloudConfigModal() {
+            if (!(session.role === 'admin' && session.user && session.user.primary === true)) {
+                showToast('Only the Master Admin can view or edit Firebase configuration.', 'error');
+                return;
+            }
             const current = getSavedFirebaseConfig();
             const currentStr = current ? JSON.stringify(current, null, 2) : '';
             openModal(`
@@ -583,6 +599,10 @@
 
         async function submitFirebaseConfig(e) {
             e.preventDefault();
+            if (!(session.role === 'admin' && session.user && session.user.primary === true)) {
+                showToast('Only the Master Admin can edit Firebase configuration.', 'error');
+                return;
+            }
             const raw = document.getElementById('fb-config-input').value.trim();
             try {
                 const parsed = JSON.parse(raw);
@@ -598,6 +618,10 @@
         }
 
         async function disconnectFirebase() {
+            if (!(session.role === 'admin' && session.user && session.user.primary === true)) {
+                showToast('Only the Master Admin can disconnect Firebase.', 'error');
+                return;
+            }
             localStorage.removeItem(FB_CONFIG_KEY);
             await initFirebaseSync(null);
             closeModal();
